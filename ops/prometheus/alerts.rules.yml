@@ -1,0 +1,153 @@
+# ADR-0008 metric map alerts. tests/ops/rule-eval.ts reads this file line by line, so keep
+# one group, scalar values on one line, single-quoted expr and summary, and no flow or block styles.
+groups:
+  - name: insta-automation
+    rules:
+      # The floor of 0.01 acks/s is a placeholder, tuned after launch.
+      # or vector(0) keeps the rule firing when no api target is scraped at all.
+      - alert: WebhookRateBelowFloor
+        expr: '(sum(rate(webhook_acks_total[5m])) or vector(0)) < 0.01'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Webhook ack rate below the configured floor for 15 min'
+          owner_adr: ADR-0004
+      - alert: WebhookAckP99High
+        expr: 'histogram_quantile(0.99, sum by (le) (rate(webhook_ack_seconds_bucket[5m]))) > 2'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Webhook ack p99 above 2 s'
+          owner_adr: ADR-0004
+      # 4xx includes unauthenticated 401s anyone can trigger, so it waits 5 min and does not page.
+      - alert: WebhookNon2xxHigh
+        expr: 'sum(rate(webhook_acks_total{status!~"2.."}[5m])) / sum(rate(webhook_acks_total[5m])) > 0.01'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Non-2xx webhook acks above 1 % over 5 min'
+          owner_adr: ADR-0004
+      - alert: WebhookPayloadTooLarge
+        expr: 'increase(webhook_acks_total{status="413"}[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Webhook answered 413'
+          owner_adr: ADR-0004
+      # api replicas run no sampler and export db_up 0 forever, so only worker targets count.
+      - alert: DatabaseDown
+        expr: 'min by (instance) (db_up{role="worker"}) == 0'
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Worker sampler cannot reach the database'
+          owner_adr: ADR-0004
+      - alert: AccountPausedOrReauth
+        expr: 'increase(account_state_changes_total{to=~"paused_abuse|reauth_required"}[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'An account entered paused_abuse or reauth_required'
+          owner_adr: ADR-0005
+      - alert: SendUnknownDelivered
+        expr: 'increase(send_unknown_delivered_total[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A send with an unknown outcome was treated as delivered'
+          owner_adr: ADR-0005
+      - alert: SendNoAccount
+        expr: 'increase(send_no_account_total[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A send was attempted with no accounts row'
+          owner_adr: ADR-0005
+      - alert: JobDead
+        expr: 'increase(jobs_dead_total{kind!="subscription_check"}[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A job moved to dead'
+          owner_adr: ADR-0001
+      - alert: SubscriptionCheckStale
+        expr: 'time() - max by (account_id) (subscription_last_ok_timestamp_seconds) > 3600 unless on() (app_sends_paused == 1)'
+        for: 45m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'subscription_check has not succeeded for an account in over 1 h'
+          owner_adr: ADR-0008 row 20
+      - alert: InboxDecodeErrors
+        expr: 'increase(inbox_decode_errors_total[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A webhook item failed to decode'
+          owner_adr: ADR-0008 row 16
+      - alert: SamplerStale
+        expr: 'time() - max(sampler_last_run_timestamp_seconds) > 120'
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No worker sampler pass for over 120 s'
+          owner_adr: ADR-0008 row 9
+      - alert: WorkerAbsent
+        expr: 'absent(up{role="worker"} == 1)'
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No worker target is up'
+          owner_adr: ADR-0008 row 9
+      - alert: QueueP2Stuck
+        expr: 'max(jobs_oldest_queued_seconds{priority="2"}) > 60'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Oldest queued priority 2 job older than 60 s'
+          owner_adr: ADR-0001
+      - alert: JobClaimP95High
+        expr: 'histogram_quantile(0.95, sum by (le) (rate(jobs_claim_seconds_bucket[5m]))) > 0.1'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Job claim p95 above 100 ms'
+          owner_adr: ADR-0001
+      - alert: PromptSendLag
+        expr: 'max(waits_prompt_unsent_1h) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A wait prompt is still unsent after 1 h'
+          owner_adr: ADR-0002
+      - alert: WaitUnboundRebindConflict
+        expr: 'increase(wait_unbound_total{cause="rebind_conflict"}[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A wait was unbound by a rebind conflict'
+          owner_adr: ADR-0002
+      - alert: DefinitionReparseFailed
+        expr: 'increase(definition_reparse_failures_total[5m]) > 0'
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A stored automation definition failed strict re-parse'
+          owner_adr: ADR-0003
