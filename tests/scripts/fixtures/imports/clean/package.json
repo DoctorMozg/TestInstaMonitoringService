@@ -1,0 +1,20 @@
+{
+  "name": "check-imports-fixture-clean",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#app/*": "./src/app/*.ts",
+    "#ingest/*": "./src/ingest/*.ts",
+    "#management/*": "./src/management/*.ts",
+    "#automations/*": "./src/automations/*.ts",
+    "#routing/*": "./src/routing/*.ts",
+    "#engine/*": "./src/engine/*.ts",
+    "#waits/*": "./src/waits/*.ts",
+    "#jobs/*": "./src/jobs/*.ts",
+    "#platform/*": "./src/platform/*.ts",
+    "#worker/*": "./src/worker/*.ts",
+    "#db/*": "./src/db/*.ts",
+    "#clock/*": "./src/clock/*.ts",
+    "#shared/*": "./src/shared/*.ts"
+  }
+}
