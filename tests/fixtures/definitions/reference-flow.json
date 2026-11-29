@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "trigger": {
+    "type": "comment.keyword",
+    "posts": "all",
+    "keywords": ["pricing"],
+    "match": "word"
+  },
+  "steps": [
+    { "id": "ack", "type": "reply_comment", "text": "Sent you a DM!" },
+    {
+      "id": "ask",
+      "type": "collect_input",
+      "prompt": "What's your email?",
+      "validator": "email",
+      "saveAs": "email",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "maxRetries": 2,
+      "timeout": "24h",
+      "onInvalidExhausted": "end",
+      "onTimeout": "end"
+    },
+    { "id": "link", "type": "send_message", "text": "Here you go: https://example.com ({{email}})" }
+  ]
+}

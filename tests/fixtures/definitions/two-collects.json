@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "trigger": { "type": "comment.keyword", "posts": "all", "keywords": ["newsletter"] },
+  "steps": [
+    {
+      "id": "ask_email",
+      "type": "collect_input",
+      "prompt": "What's your email?",
+      "validator": "email",
+      "saveAs": "email",
+      "retryMessage": "That doesn't look like an email, try again?"
+    },
+    {
+      "id": "ask_work_email",
+      "type": "collect_input",
+      "prompt": "And your work email?",
+      "validator": "email",
+      "saveAs": "work_email",
+      "retryMessage": "That doesn't look like an email, try again?"
+    },
+    {
+      "id": "confirm",
+      "type": "send_message",
+      "text": "Thanks! We'll write to {{email}} and {{work_email}}."
+    }
+  ]
+}
