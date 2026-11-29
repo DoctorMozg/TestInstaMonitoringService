@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "trigger": { "type": "comment.keyword", "posts": "all", "keywords": ["guide"] },
+  "steps": [
+    {
+      "id": "ask",
+      "type": "collect_input",
+      "prompt": "Where should we send the guide? Reply with your email.",
+      "validator": "email",
+      "saveAs": "email",
+      "retryMessage": "That doesn't look like an email, try again?"
+    },
+    {
+      "id": "link",
+      "type": "send_message",
+      "text": "Here is the guide: https://example.com/guide"
+    },
+    { "id": "followup", "type": "send_message", "text": "We also sent a copy to {{email}}." }
+  ]
+}

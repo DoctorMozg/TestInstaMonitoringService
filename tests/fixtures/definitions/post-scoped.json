@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "trigger": {
+    "type": "comment.keyword",
+    "posts": ["17900000000000001", "17900000000000002"],
+    "keywords": ["pricing"]
+  },
+  "steps": [
+    { "id": "ack", "type": "reply_comment", "text": "Check your DMs for this post's pricing!" },
+    {
+      "id": "ask",
+      "type": "collect_input",
+      "prompt": "What's your email?",
+      "validator": "email",
+      "saveAs": "email",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "maxRetries": 1,
+      "timeout": "48h"
+    },
+    {
+      "id": "link",
+      "type": "send_message",
+      "text": "This post's price list: https://example.com/post-pricing ({{email}})"
+    }
+  ]
+}

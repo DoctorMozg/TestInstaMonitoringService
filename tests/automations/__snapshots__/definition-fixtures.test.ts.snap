@@ -1,0 +1,163 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`ADR-0003: "Fixture test: every committed v1 definition parses against the current registry and matches its stored snapshot": tests/fixtures/definitions > collect-first.json parses against the current registry and matches its stored snapshot 1`] = `
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "ask",
+      "maxRetries": 2,
+      "onInvalidExhausted": "end",
+      "onTimeout": "end",
+      "prompt": "Where should we send the guide? Reply with your email.",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "saveAs": "email",
+      "timeout": "24h",
+      "type": "collect_input",
+      "validator": "email",
+    },
+    {
+      "id": "link",
+      "text": "Here is the guide: https://example.com/guide",
+      "type": "send_message",
+    },
+    {
+      "id": "followup",
+      "text": "We also sent a copy to {{email}}.",
+      "type": "send_message",
+    },
+  ],
+  "trigger": {
+    "keywords": [
+      "guide",
+    ],
+    "match": "word",
+    "posts": "all",
+    "type": "comment.keyword",
+  },
+}
+`;
+
+exports[`ADR-0003: "Fixture test: every committed v1 definition parses against the current registry and matches its stored snapshot": tests/fixtures/definitions > post-scoped.json parses against the current registry and matches its stored snapshot 1`] = `
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "ack",
+      "text": "Check your DMs for this post's pricing!",
+      "type": "reply_comment",
+    },
+    {
+      "id": "ask",
+      "maxRetries": 1,
+      "onInvalidExhausted": "end",
+      "onTimeout": "end",
+      "prompt": "What's your email?",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "saveAs": "email",
+      "timeout": "48h",
+      "type": "collect_input",
+      "validator": "email",
+    },
+    {
+      "id": "link",
+      "text": "This post's price list: https://example.com/post-pricing ({{email}})",
+      "type": "send_message",
+    },
+  ],
+  "trigger": {
+    "keywords": [
+      "pricing",
+    ],
+    "match": "word",
+    "posts": [
+      "17900000000000001",
+      "17900000000000002",
+    ],
+    "type": "comment.keyword",
+  },
+}
+`;
+
+exports[`ADR-0003: "Fixture test: every committed v1 definition parses against the current registry and matches its stored snapshot": tests/fixtures/definitions > reference-flow.json parses against the current registry and matches its stored snapshot 1`] = `
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "ack",
+      "text": "Sent you a DM!",
+      "type": "reply_comment",
+    },
+    {
+      "id": "ask",
+      "maxRetries": 2,
+      "onInvalidExhausted": "end",
+      "onTimeout": "end",
+      "prompt": "What's your email?",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "saveAs": "email",
+      "timeout": "24h",
+      "type": "collect_input",
+      "validator": "email",
+    },
+    {
+      "id": "link",
+      "text": "Here you go: https://example.com ({{email}})",
+      "type": "send_message",
+    },
+  ],
+  "trigger": {
+    "keywords": [
+      "pricing",
+    ],
+    "match": "word",
+    "posts": "all",
+    "type": "comment.keyword",
+  },
+}
+`;
+
+exports[`ADR-0003: "Fixture test: every committed v1 definition parses against the current registry and matches its stored snapshot": tests/fixtures/definitions > two-collects.json parses against the current registry and matches its stored snapshot 1`] = `
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "id": "ask_email",
+      "maxRetries": 2,
+      "onInvalidExhausted": "end",
+      "onTimeout": "end",
+      "prompt": "What's your email?",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "saveAs": "email",
+      "timeout": "24h",
+      "type": "collect_input",
+      "validator": "email",
+    },
+    {
+      "id": "ask_work_email",
+      "maxRetries": 2,
+      "onInvalidExhausted": "end",
+      "onTimeout": "end",
+      "prompt": "And your work email?",
+      "retryMessage": "That doesn't look like an email, try again?",
+      "saveAs": "work_email",
+      "timeout": "24h",
+      "type": "collect_input",
+      "validator": "email",
+    },
+    {
+      "id": "confirm",
+      "text": "Thanks! We'll write to {{email}} and {{work_email}}.",
+      "type": "send_message",
+    },
+  ],
+  "trigger": {
+    "keywords": [
+      "newsletter",
+    ],
+    "match": "word",
+    "posts": "all",
+    "type": "comment.keyword",
+  },
+}
+`;
