@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: prettier
+        name: prettier
+        entry: pnpm exec prettier --write --ignore-unknown
+        language: system
+        types: [text]
+      - id: check-fast
+        name: check:fast
+        entry: pnpm check:fast
+        language: system
+        pass_filenames: false
+        always_run: true

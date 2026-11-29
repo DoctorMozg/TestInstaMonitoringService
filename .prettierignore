@@ -1,0 +1,9 @@
+pnpm-lock.yaml
+src/db/types.ts
+docs/
+README.md
+.mz/
+tests/scripts/fixtures/
+# Prettier would rewrite the governance block's emphasis markers in CLAUDE.md.
+CLAUDE.md
+.claude/

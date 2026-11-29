@@ -28,7 +28,7 @@ Chosen from `.mz/research/2026_11_28_research_automation_backend_strict_ts.md`. 
 - **Type checking:** TypeScript 7.0.2 (native compiler), used only for `tsc --noEmit`. Run `npm view typescript version` before pinning.
 - **HTTP:** Fastify 5. The webhook route must keep the raw body (buffer content-type parser) so `X-Hub-Signature-256` can be verified.
 - **Validation:** Zod 4, at system edges (webhooks, env, automation definitions).
-- **Database:** Postgres through Kysely + `pg`. Runs, waits and one `jobs` table (outbox and timers together) are our own tables, claimed with `FOR UPDATE SKIP LOCKED`. pg-boss or Graphile Worker is a fallback but not a drop-in.
+- **Database:** Postgres through Kysely + `pg`. Runs, waits and one `jobs` table (outbox and timers together) are our own tables, claimed with `FOR UPDATE SKIP LOCKED`. pg-boss or Graphile Worker is a fallback, not a drop-in.
 - **Metrics:** `prom-client`, pull-based `GET /metrics`, collected by a Prometheus-compatible scraper, with alerts delivered through Alertmanager.
 - **Tests:** Vitest + Testcontainers Postgres. Time comes from an injected `Clock`, since fake timers don't control `AbortSignal.timeout`.
 - **Logging:** Pino.
@@ -44,7 +44,35 @@ Chosen from `.mz/research/2026_11_28_research_automation_backend_strict_ts.md`. 
 
 ## Commands
 
-No code has been scaffolded yet (no `package.json`). Once it exists, add the build, lint, test, and single-test commands here.
+- `pnpm install --frozen-lockfile`: install exactly what `pnpm-lock.yaml` pins.
+- `pnpm check:fast`: typecheck, lint, knip, format check, Clock script and import-direction script. The commit hook runs it; no Docker needed.
+- `pnpm check`: `check:fast` plus `db:types:check`, the Vitest suites and the start checks. CI runs it; needs Docker.
+- `pnpm test`: run every Vitest suite.
+- `pnpm vitest run <file>`: run a single test file.
+- `pnpm db:migrate`: one-shot pre-deploy migration step (`src/app/migrate.ts`).
+- `pnpm db:types`: regenerate `src/db/types.ts` with kysely-codegen against a Testcontainers Postgres.
+- `pnpm db:types:check`: regenerate and fail if `src/db/types.ts` changed.
+- `pnpm start:api` / `pnpm start:worker`: start the API or the worker process.
+- `pnpm dev`: start both entry points in one process for local development.
+- `pnpm check:start`: start checks (process boots, `/healthz` answers 200, SIGTERM exits 0).
+
+Cross-module imports use the `package.json` `imports` map without a file extension: `import { x } from '#platform/port/gateway'` resolves to `src/platform/port/gateway.ts`. A throwaway probe confirmed this form under Node type stripping, `tsc` and Vitest; a missing target fails `tsc` with TS2307. Relative imports still end in `.ts`.
+
+Notes:
+
+- Local Node is 24.22.1 while `engines` says `>=24.22.3` (no `engine-strict`), so the start checks can't prove the >= 24.22.3 criterion locally. CI uses `.nvmrc` (24.22.3).
+- pre-commit 3.6.2 is installed, so the hooks use `language: system`, the pre-4.4 name of `unsupported`.
+- knip's `exports`, `types`, `enumMembers`, `duplicates` and `subpaths` (unused `#` import-map entries) rules stay at `warn` until U53, which also decides whether `#app/*` stays (the composition root may never be imported).
+- Because `scripts/*.ts` is a knip entry and `scripts/lib-probe.ts` imports every package, knip can't report those packages as unused. Revisit at U53, e.g. drop the probe from knip entries once src imports them.
+- `npm view typescript version` returned 7.0.2 on 2026-11-29; `typescript` is pinned to 7.0.2, `oxlint-tsgolint` to 7.0.2009 and `kysely-codegen` to 0.20.0.
+- Lib probe (`pnpm check:libs`, `scripts/lib-probe.ts`, `skipLibCheck: false`): fastify, kysely, pg + @types/pg, zod, pino, prom-client, vitest, testcontainers, @testcontainers/postgresql, prettier, knip, oxlint, typescript and @types/node pass.
+- kysely-codegen 0.20.0 fails the lib probe with TS2307 for its optional dialect peers `kysely-bun-sqlite` (`dist/introspector/dialects/kysely-bun-sqlite/kysely-bun-sqlite-dialect.d.ts:6`) and `@libsql/kysely-libsql` (`dist/introspector/dialects/libsql/libsql-dialect.d.ts:6`); no other probed package imports it.
+- So its probe import is a comment, departing from the spec's "keep the probe file importing it" (`tsc` can't scope lib checking per package; `@ts-expect-error` doesn't reach a `.d.ts`), and knip keeps `ignoreDependencies: ["kysely-codegen"]` until U22/U27 use it from code.
+- kysely-codegen 0.20.0 calls `require("typescript").createSourceFile` (`dist/generator/parser/type-expression-parser.js:46`, for RawExpression nodes and string overrides), which TS 7.0.2 lacks, so U22 may need the `@typescript/typescript6` alias from "TypeScript 7 constraints".
+- Tool package types: typescript (`./lib/version.cjs` + `version.d.cts`) and oxlint (`dist/index.d.ts`) are probed; oxlint-tsgolint has no types, so isn't importable.
+- Floating-promise wiring check: a temporary `tests/floating-promise.test.ts` failed `pnpm lint` with `typescript(no-floating-promises): Promises must be awaited, add void operator to ignore.`, then the file was removed.
+- oxlint `plugins` replaces the defaults, so `oxc` is off.
+- `CLAUDE.md` is in `.prettierignore`: Prettier would rewrite the governance block's `*emphasis*` as `_emphasis_`. So this Commands section isn't format-checked either.
 
 <!-- mz-gov:governance-policy v=0.64.4 start -->
 <!-- source: governance-policy.md -->
