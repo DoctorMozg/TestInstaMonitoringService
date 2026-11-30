@@ -45,6 +45,11 @@ function handleError(err: unknown, request: FastifyRequest, reply: FastifyReply)
   return reply.status(500).send(envelope('internal', 'internal error'));
 }
 
+// The URL and method are not echoed: the envelope names the failure, not the request.
+function routeNotFound(_request: FastifyRequest, reply: FastifyReply): FastifyReply {
+  return reply.status(404).send(envelope('not_found', 'route not found'));
+}
+
 // Not wrapped in fastify-plugin: the auth hook must stay inside this scope, away from /webhooks and /healthz.
 export async function managementPlugin(
   app: FastifyInstance,
@@ -68,5 +73,12 @@ export async function managementPlugin(
   });
   app.setErrorHandler(handleError);
 
-  for (const register of routes) await app.register(register, { prefix: '/v1' });
+  // One /v1 scope: Fastify allows a single not-found handler per prefix, and there may be several route factories.
+  await app.register(
+    async (v1) => {
+      v1.setNotFoundHandler(routeNotFound);
+      for (const register of routes) await v1.register(register);
+    },
+    { prefix: '/v1' },
+  );
 }

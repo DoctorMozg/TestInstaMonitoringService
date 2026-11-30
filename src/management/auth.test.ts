@@ -9,6 +9,7 @@ const ADR_0007_ROW_14_TOKEN =
   'ADR-0007 row 14: "accepts only requests carrying a gateway-issued token (HMAC-signed with a shared secret from config, short expiry) that names the account id" ... "Missing or invalid token → 401"';
 const ADR_0007_ROW_14_ROTATION =
   'ADR-0007 row 14: "Rotation: config accepts a current and a previous secret, so the gateway can switch keys without downtime"';
+const ADR_0005_APP_ROW = 'ADR-0005: "one extra row with `account_id = \'*\'` for app-wide pauses"';
 const ADR_0008_ROW_13_PAGES =
   'ADR-0008 row 13: "Pages are keyset on `(created_at, id)` descending" ... "default 50, maximum 200, with an opaque `nextCursor`"';
 
@@ -144,6 +145,22 @@ describe(`${ADR_0007_ROW_14_ROTATION}`, () => {
     const token = signToken({ accountId: ACCT_A, expiresAt: EXPIRES_AT }, PREVIOUS_SECRET);
 
     expect(verifyToken(token, [SECRET], T0)).toBeNull();
+  });
+});
+
+describe(`${ADR_0005_APP_ROW}`, () => {
+  it("a correctly signed, unexpired token naming the app-wide '*' row is rejected", () => {
+    const signed = signToken({ accountId: '*', expiresAt: EXPIRES_AT }, SECRET);
+    const fromGateway = gatewayToken({ acc: '*', exp: EXP_SECONDS }, SECRET);
+
+    expect(verifyToken(signed, [SECRET], T0)).toBeNull();
+    expect(verifyToken(fromGateway, [SECRET], T0)).toBeNull();
+  });
+
+  it('an account id that only contains * still verifies', () => {
+    const token = gatewayToken({ acc: 'acct-*', exp: EXP_SECONDS }, SECRET);
+
+    expect(verifyToken(token, [SECRET], T0)).toEqual({ accountId: 'acct-*' });
   });
 });
 

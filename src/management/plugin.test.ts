@@ -14,6 +14,8 @@ const ADR_0007_ROW_14_ROTATION =
   'ADR-0007 row 14: "Rotation: config accepts a current and a previous secret"';
 const OUTSIDE_PLUGIN =
   'ADR-0007 row 14: "registered in their own Fastify plugin with the auth hook"; design: "`/metrics` is outside the management auth plugin"';
+const ADR_0008_ROW_13_V1 =
+  'ADR-0008 row 13: "Management routes, all under `/v1`, in the auth plugin of ADR-0007 row 14"';
 const ADR_0008_ROW_13_ENVELOPE =
   'ADR-0008 row 13: "Errors use one envelope `{error: {code, message, details?}}` from `setErrorHandler` (ADR-0006)"';
 
@@ -70,6 +72,15 @@ function bearer(token: string): Record<string, string> {
 
 function errorBody(raw: unknown): ErrorBody {
   return raw as ErrorBody;
+}
+
+// Exactly { error: { code: 'not_found', message } }: no details and nothing beside the envelope.
+function expectNotFoundEnvelope(raw: unknown): void {
+  const body = errorBody(raw);
+  expect(Object.keys(body)).toEqual(['error']);
+  expect(Object.keys(body.error).toSorted()).toEqual(['code', 'message']);
+  expect(body.error.code).toBe('not_found');
+  expect(body.error.message).toMatch(/\S/);
 }
 
 beforeAll(async () => {
@@ -148,6 +159,26 @@ describe(`${ADR_0007_ROW_14_NO_TOKEN}`, () => {
 
     expect(res.statusCode).toBe(401);
     expect(handlerCalls).toBe(0);
+  });
+
+  it("a token naming the app-wide '*' account answers 401 and the handler does not run", async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/probe',
+      headers: bearer(tokenFor('*')),
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(errorBody(res.json()).error.code).toBe('unauthorized');
+    expect(handlerCalls).toBe(0);
+  });
+
+  // Otherwise a caller without a token could probe which /v1 paths exist.
+  it('an unknown /v1 path without a token answers 401, not 404', async () => {
+    const res = await app.inject({ method: 'GET', url: '/v1/no-such-route' });
+
+    expect(res.statusCode).toBe(401);
+    expect(errorBody(res.json()).error.code).toBe('unauthorized');
   });
 });
 
@@ -285,4 +316,39 @@ describe(`${ADR_0008_ROW_13_ENVELOPE}`, () => {
       expect(handlerCalls).toBe(0);
     },
   );
+});
+
+describe(`${ADR_0008_ROW_13_V1}; ${ADR_0008_ROW_13_ENVELOPE}`, () => {
+  it.each([['/v1/no-such-route'], ['/v1'], ['/v1/probe/extra']])(
+    'an unknown path %s answers 404 in the error envelope without echoing the path',
+    async (url) => {
+      const res = await app.inject({ method: 'GET', url, headers: bearer(tokenFor(ACCT_A)) });
+
+      expect(res.statusCode).toBe(404);
+      expectNotFoundEnvelope(res.json());
+      expect(res.body).not.toContain('no-such-route');
+      expect(res.body).not.toContain('extra');
+      expect(handlerCalls).toBe(0);
+    },
+  );
+
+  it('an unknown method on a known /v1 path answers 404 in the error envelope', async () => {
+    const res = await app.inject({
+      method: 'DELETE',
+      url: '/v1/probe',
+      headers: bearer(tokenFor(ACCT_A)),
+    });
+
+    expect(res.statusCode).toBe(404);
+    expectNotFoundEnvelope(res.json());
+    expect(handlerCalls).toBe(0);
+  });
+
+  it('an unknown path outside /v1 is not answered by the management plugin', async () => {
+    const res = await app.inject({ method: 'GET', url: '/no-such-route' });
+
+    // 404 rather than 401 shows the auth hook does not reach it either.
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).not.toMatchObject({ error: { code: 'not_found' } });
+  });
 });

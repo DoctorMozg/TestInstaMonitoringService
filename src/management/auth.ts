@@ -3,7 +3,16 @@ import { z } from 'zod';
 
 // ADR-0007 row 14 gateway token: base64url(JSON {acc, exp}) + '.' + base64url(HMAC-SHA256(secret, first part)).
 
-const claimsSchema = z.object({ acc: z.string().min(1), exp: z.number() });
+// ADR-0005's app-wide accounts row; no gateway token may act as it.
+const APP_WIDE_ACCOUNT = '*';
+
+const claimsSchema = z.object({
+  acc: z
+    .string()
+    .min(1)
+    .refine((acc) => acc !== APP_WIDE_ACCOUNT),
+  exp: z.number(),
+});
 
 function assertSecret(fn: string, secret: string): void {
   if (secret === '') throw new RangeError(`${fn}: a secret must be non-empty`);
