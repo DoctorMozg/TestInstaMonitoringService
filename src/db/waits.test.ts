@@ -19,7 +19,6 @@ import {
   listQueuedOldestFirst,
   listWaitsForRun,
   openQueuedWait,
-  queuedWaitsQuery,
   rekeyWaits,
   setPromptSent,
   type WaitRecord,
@@ -349,6 +348,18 @@ describe(`${ADR_0002_ONE_OPEN}`, () => {
     await expect(rejected).rejects.toThrow('insertWait');
     expect(await inTx((tx) => listWaitsForRun(tx, runId))).toEqual([]);
   });
+
+  it('findOpenWait plans an index scan on waits_one_open_per_contact_key', async () => {
+    const seeded = await seedPlannerWaits(await seedRun());
+
+    const { result, query } = await lastStatementOf((tx) => findOpenWait(tx, KEY));
+    const nodes = await genericPlanNodes(query);
+
+    expect(result?.id).toBe(seeded.openId);
+    expect(query).toMatch(/^select \* from "waits"/i);
+    expect(indexNames(nodes)).toContain('waits_one_open_per_contact_key');
+    expect(seqScansOnWaits(nodes)).toEqual([]);
+  });
 });
 
 describe(`${ADR_0002_CLOSED}`, () => {
@@ -379,6 +390,19 @@ describe(`${ADR_0002_CLOSED}`, () => {
 
     await expect(rejected).rejects.toBeInstanceOf(RangeError);
     await expect(rejected).rejects.toThrow('closeWaitCas');
+    expect(await read(w.id)).toEqual(w);
+  });
+
+  // string[] so the cast below is a plain downcast; prototype keys and a non-close status reach the lookup.
+  const UNKNOWN_CLOSE_STATUSES: string[] = ['toString', 'constructor', 'open'];
+
+  it.each(UNKNOWN_CLOSE_STATUSES)('closeWaitCas rejects an unknown to=%s naming it', async (to) => {
+    const w = await addWait({ runId: await seedRun(), status: 'open' });
+
+    const rejected = close(w.id, ['open'], to as CloseTo, 'answered');
+
+    await expect(rejected).rejects.toBeInstanceOf(RangeError);
+    await expect(rejected).rejects.toThrow(`closeWaitCas: unknown close status: ${to}`);
     expect(await read(w.id)).toEqual(w);
   });
 
@@ -527,34 +551,29 @@ describe(`${ADR_0002_PROMOTION}`, () => {
 
 describe(`${ADR_0008_ROW_7_FOLLOW_ON}`, () => {
   it('the promotion query plans an index scan on waits_queued_idx', async () => {
-    const runId = await seedRun();
+    const seeded = await seedPlannerWaits(await seedRun());
 
-    await inTx(async (tx) => {
-      // Rows outside the partial predicate and on other keys make the partial index the clear choice.
-      for (let i = 0; i < 40; i++) {
-        await insertIn(tx, { runId, status: 'expired', endReason: 'queue_full' });
-      }
-      for (let i = 0; i < 20; i++) {
-        await insertIn(tx, { runId, key: { ...KEY, igsid: `u-f${String(i)}` }, status: 'queued' });
-      }
-      for (let i = 0; i < 3; i++) {
-        await insertIn(tx, {
-          runId,
-          status: 'queued',
-          now: new Date(T0.getTime() + i * MINUTE_MS),
-        });
-      }
-      const db = sqlOf(tx);
-      await sql`ANALYZE waits`.execute(db);
-      await sql`ANALYZE runs`.execute(db);
-      await sql`SET LOCAL enable_seqscan = off`.execute(db);
+    const { result, query } = await lastStatementOf((tx) => listQueuedOldestFirst(tx, KEY));
+    const nodes = await genericPlanNodes(query);
 
-      const rows = await queuedWaitsQuery(tx, KEY).explain<{ 'QUERY PLAN': string }>();
-      const plan = rows.map((r) => r['QUERY PLAN']).join('\n');
+    expect(result.map((w) => w.id)).toEqual(seeded.queuedIds);
+    expect(query).toMatch(/inner join "runs"/i);
+    expect(query).toMatch(/order by/i);
+    expect(indexNames(nodes)).toContain('waits_queued_idx');
+    // The single-row runs table may seq scan; only waits must not.
+    expect(seqScansOnWaits(nodes)).toEqual([]);
+  });
 
-      expect(plan).toMatch(/waits_queued_idx/);
-      expect(await listQueuedOldestFirst(tx, KEY)).toHaveLength(3);
-    });
+  it('countQueued plans an index scan on waits_queued_idx', async () => {
+    await seedPlannerWaits(await seedRun());
+
+    const { result, query } = await lastStatementOf((tx) => countQueued(tx, KEY));
+    const nodes = await genericPlanNodes(query);
+
+    expect(result).toBe(3);
+    expect(query).toMatch(/count\(\*\)/i);
+    expect(indexNames(nodes)).toContain('waits_queued_idx');
+    expect(seqScansOnWaits(nodes)).toEqual([]);
   });
 });
 
@@ -623,6 +642,26 @@ describe(`${ADR_0002_REBIND}`, () => {
 
     expect(pgErrorCode(err)).toBe('23505');
     expect((await read(onOld.id))?.contactIgsid).toBe('u-1');
+  });
+
+  it('rekeyWaits plans index scans on both waits partial indexes', async () => {
+    await seedPlannerWaits(await seedRun());
+
+    const { result, query } = await lastStatementOf((tx) =>
+      rekeyWaits(tx, {
+        platform: 'instagram',
+        accountId: ACCT_A,
+        oldIgsid: 'u-1',
+        newIgsid: 'u-9',
+      }),
+    );
+    const nodes = await genericPlanNodes(query);
+
+    expect(result).toHaveLength(4);
+    expect(query).toMatch(/^update "waits"/i);
+    expect(indexNames(nodes)).toContain('waits_one_open_per_contact_key');
+    expect(indexNames(nodes)).toContain('waits_queued_idx');
+    expect(seqScansOnWaits(nodes)).toEqual([]);
   });
 });
 
@@ -709,6 +748,13 @@ describe(`${ADR_0002_PROMPT_LAG}`, () => {
     await expect(rejected).rejects.toBeInstanceOf(RangeError);
     await expect(rejected).rejects.toThrow('countUnsentPromptsOlderThan');
   });
+
+  it('countUnsentPromptsOlderThan sends the open status as a literal', async () => {
+    const { result, query } = await lastStatementOf((tx) => countUnsentPromptsOlderThan(tx, T1));
+
+    expect(result).toBe(0);
+    expect(query).toContain(`"status" = 'open'`);
+  });
 });
 
 describe(`${ADR_0002_LOCK}`, () => {
@@ -766,3 +812,97 @@ describe(`${ADR_0002_LOCK}`, () => {
     }
   });
 });
+
+// 4000 rows outside both partial predicates plus 1000 queued and 1000 open on other keys, so the
+// planner prefers the partial indexes for KEY on its own.
+async function seedPlannerWaits(runId: string): Promise<{ openId: string; queuedIds: string[] }> {
+  await sql`
+    INSERT INTO waits (id, run_id, step_id, platform, account_id, contact_igsid, prompt_kind, status,
+                       queued_at, opened_at, prompt_sent_at, timeout_at, invalid_count, end_reason)
+    SELECT gen_random_uuid(), ${runId}::uuid, 's1', 'instagram', ${ACCT_A},
+           CASE WHEN g <= 4000 THEN 'u-x-' || (g % 400) WHEN g <= 5000 THEN 'u-q-' || g ELSE 'u-o-' || g END,
+           'dm',
+           CASE WHEN g <= 4000 THEN 'expired' WHEN g <= 5000 THEN 'queued' ELSE 'open' END,
+           CASE WHEN g <= 5000 THEN timestamptz '2026-01-01T00:00:00Z' + g * interval '1 second' END,
+           CASE WHEN g > 5000 THEN timestamptz '2026-01-01T00:00:00Z' + g * interval '1 second' END,
+           NULL, NULL, 0,
+           CASE WHEN g <= 4000 THEN 'queue_full' END
+    FROM generate_series(1, 6000) AS g
+  `.execute(tdb.sql);
+  const seeded = await inTx(async (tx) => {
+    const queuedIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const q = await insertIn(tx, {
+        runId,
+        status: 'queued',
+        now: new Date(T0.getTime() + i * MINUTE_MS),
+      });
+      queuedIds.push(q.id);
+    }
+    const open = await insertIn(tx, { runId, status: 'open' });
+    return { openId: open.id, queuedIds };
+  });
+  await sql`ANALYZE waits`.execute(tdb.sql);
+  await sql`ANALYZE runs`.execute(tdb.sql);
+  return seeded;
+}
+
+// An idle-in-transaction backend's pg_stat_activity.query is the last statement it ran.
+function lastStatementOf<TResult>(
+  fn: (tx: Tx) => Promise<TResult>,
+): Promise<{ result: TResult; query: string }> {
+  return inTx(async (tx) => {
+    const pid = await backendPid(tx);
+    const result = await fn(tx);
+    const {
+      rows: [activity],
+    } = await sql<{ query: string }>`
+      SELECT query FROM pg_stat_activity WHERE pid = ${pid}
+    `.execute(tdb.sql);
+    if (activity === undefined) throw new Error(`no pg_stat_activity row for pid ${String(pid)}`);
+    return { result, query: activity.query };
+  });
+}
+
+async function genericPlanNodes(query: string): Promise<PlanNode[]> {
+  const { rows } = await sql
+    .raw<{ 'QUERY PLAN': unknown }>(`EXPLAIN (GENERIC_PLAN, FORMAT JSON) ${query}`)
+    .execute(tdb.sql);
+  return planNodes(rootPlan(rows[0]?.['QUERY PLAN']));
+}
+
+function seqScansOnWaits(nodes: PlanNode[]): PlanNode[] {
+  return nodes.filter((n) => n.nodeType === 'Seq Scan' && n.relation === 'waits');
+}
+
+function indexNames(nodes: PlanNode[]): unknown[] {
+  return nodes.map((n) => n.indexName);
+}
+
+type PlanNode = { nodeType: unknown; indexName: unknown; relation: unknown };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function rootPlan(explain: unknown): unknown {
+  if (!Array.isArray(explain))
+    throw new TypeError(`EXPLAIN JSON is not an array: ${String(explain)}`);
+  const first: unknown = explain[0];
+  if (!isRecord(first)) throw new TypeError('EXPLAIN JSON has no top-level object');
+  return first['Plan'];
+}
+
+function planNodes(node: unknown): PlanNode[] {
+  if (!isRecord(node)) return [];
+  const children: unknown = node['Plans'];
+  const childNodes = Array.isArray(children) ? children.flatMap((c: unknown) => planNodes(c)) : [];
+  return [
+    {
+      nodeType: node['Node Type'],
+      indexName: node['Index Name'],
+      relation: node['Relation Name'],
+    },
+    ...childNodes,
+  ];
+}
