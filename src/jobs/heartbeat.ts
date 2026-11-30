@@ -1,8 +1,9 @@
-import { sqlOf, type Db } from '#db/connection';
+import { sql } from 'kysely';
+import { sqlOf, type Db, type Tx } from '#db/connection';
 import type { JobLease } from './port.ts';
 
 export async function heartbeat(
-  db: Db,
+  db: Db | Tx,
   lease: JobLease,
   opts: { now: Date; leaseMs: number },
 ): Promise<boolean> {
@@ -13,9 +14,11 @@ export async function heartbeat(
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) {
     throw new RangeError(`heartbeat: leaseMs must be a positive integer: ${String(leaseMs)}`);
   }
+  const until = new Date(now.getTime() + leaseMs);
   const res = await sqlOf(db)
     .updateTable('jobs')
-    .set({ lease_until: new Date(now.getTime() + leaseMs) })
+    // Beats can overlap and commit out of order, so lease_until never moves backward.
+    .set({ lease_until: sql<Date>`greatest(${sql.ref('lease_until')}, ${until})` })
     .where('id', '=', lease.id)
     .where('lease_token', '=', lease.leaseToken)
     .where('status', '=', 'running')
