@@ -21,6 +21,8 @@ import {
 } from '#db/automations';
 import { type Db, type Tx, withTx } from '#db/connection';
 import { DISABLED_MODES } from '#db/enums';
+import { metrics } from '#shared/metrics';
+import { PostCommit } from '#shared/post-commit';
 import { encodeCursor, parsePage } from './cursor.ts';
 import { disableAutomationWithMode } from './disable.ts';
 import { HttpError } from './http-errors.ts';
@@ -29,10 +31,12 @@ import type { ManagementRoutes } from './plugin.ts';
 // Postgres int columns; a larger value would fail in SQL as a 500 instead of a 400.
 const PG_INT_MAX = 2_147_483_647;
 
+// ADR-0008 row 6: 1 to 100 characters after trim.
 const nameSchema = z
   .string()
   .trim()
   .min(1)
+  .max(100)
   .refine((s) => !s.includes('\u0000'), 'name must not contain NUL');
 const prioritySchema = z.int32();
 
@@ -71,16 +75,24 @@ function validDefinition(input: unknown): DefinitionV1 {
 // ADR-0003 overlap: compared with the account's enabled automations; the candidate's own id is skipped.
 async function overlapWarnings(
   tx: Tx,
+  ctx: { log: Logger; post: PostCommit },
   accountId: string,
   candidate: { id: string; definition: DefinitionV1 },
 ): Promise<ReturnType<typeof findOverlaps>> {
   const enabled = await listEnabledWithDefinitions(tx, accountId);
-  const others = enabled.map((a) => {
+  const others = enabled.flatMap((a) => {
     const parsed = parseStoredDefinition(a.definition);
-    if (!parsed.ok) {
-      throw new Error(`stored definition of automation ${a.id} does not parse: ${parsed.error}`);
-    }
-    return { id: a.id, name: a.name, definition: parsed.definition };
+    if (parsed.ok) return [{ id: a.id, name: a.name, definition: parsed.definition }];
+    // ADR-0003: a failed re-parse is a deploy race and overlap warnings never reject, so only this row is left out.
+    // The skip only reaches a caller once the response's transaction commits, so log and count then.
+    ctx.post.add(() => {
+      metrics.definitionReparseFailuresTotal.inc();
+      ctx.log.error(
+        { account_id: accountId, automation_id: a.id, parse_error: parsed.error },
+        'stored definition does not parse; left out of overlap warnings',
+      );
+    });
+    return [];
   });
   return findOverlaps(candidate, others);
 }
@@ -99,7 +111,8 @@ export function createAutomationRoutes(deps: {
       const body = createBody.parse(request.body);
       const definition = validDefinition(body.definition);
       const now = clock.now();
-      const result = await withTx(db, async (tx) => {
+      const { result, post: afterCommit } = await withTx(db, async (tx) => {
+        const post = new PostCommit();
         const { automation } = await createAutomation(tx, {
           id: randomUUID(),
           accountId,
@@ -110,9 +123,13 @@ export function createAutomationRoutes(deps: {
           now,
         });
         await upsertAccountOnPublish(tx, { id: randomUUID(), accountId, now, buckets });
-        const warnings = await overlapWarnings(tx, accountId, { id: automation.id, definition });
-        return { automation, version: 1, warnings };
+        const warnings = await overlapWarnings(tx, { log, post }, accountId, {
+          id: automation.id,
+          definition,
+        });
+        return { result: { automation, version: 1, warnings }, post };
       });
+      afterCommit.flush();
       log.info(
         {
           account_id: accountId,
@@ -165,7 +182,8 @@ export function createAutomationRoutes(deps: {
       const { id } = idParams.parse(request.params);
       const definition = validDefinition(publishBody.parse(request.body).definition);
       const now = clock.now();
-      const result = await withTx(db, async (tx) => {
+      const { result, post: afterCommit } = await withTx(db, async (tx) => {
+        const post = new PostCommit();
         const version = await publishVersion(tx, {
           automationId: id,
           accountId,
@@ -174,9 +192,10 @@ export function createAutomationRoutes(deps: {
           now,
         });
         if (version === null) throw notFound();
-        const warnings = await overlapWarnings(tx, accountId, { id, definition });
-        return { version: version.version, warnings };
+        const warnings = await overlapWarnings(tx, { log, post }, accountId, { id, definition });
+        return { result: { version: version.version, warnings }, post };
       });
+      afterCommit.flush();
       log.info(
         { account_id: accountId, automation_id: id, version: result.version },
         'automation version published',

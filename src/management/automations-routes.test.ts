@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { parseStoredDefinition } from '#automations/definition';
 import { FakeClock } from '../../tests/support/fake-clock.ts';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
 import type { BucketConfig } from '#db/accounts';
 import { withTx } from '#db/connection';
 import type { DisabledMode, RunEndReason, RunStatus } from '#db/enums';
 import { cancelKey } from '#jobs/kinds';
+import { metrics } from '#shared/metrics';
 import { signToken } from './auth.ts';
 import { createAutomationRoutes } from './automations-routes.ts';
 import { disableAutomationWithMode } from './disable.ts';
@@ -17,10 +20,13 @@ const ADR_0008_ROW_13_CREATE =
   'ADR-0008 row 13: "`POST /automations` (`{name, priority?, definition}`; creates and publishes v1, upserts `accounts`, returns ADR-0003\'s overlap warnings)"';
 const ADR_0003_OVERLAP =
   'ADR-0003: "Publish compares the new definition with the account\'s other enabled automations and shows an overlap warning" ... "It does not reject"';
+const ADR_0003_REPARSE = 'ADR-0003: "A failed re-parse is a deploy race, not bad data"';
 const ADR_0003_FAILING_STEP =
   'ADR-0003: "A rejected definition returns the failing pass and step id"';
 const ADR_0008_ROW_13_PUBLISH =
   'ADR-0008 row 13: "`POST /automations/:id/versions` (publish a new definition); `GET /automations/:id/versions` and `GET /automations/:id/versions/:version`"';
+const ADR_0008_ROW_6_NAME =
+  'ADR-0008 row 6: "`automations.name text NOT NULL` (1 to 100 characters after trim, Zod-checked at the API, not unique)"';
 const ADR_0008_ROW_13_PATCH = 'ADR-0008 row 13: "`PATCH /automations/:id` (`name`, `priority`)"';
 const ADR_0008_ROW_13_ACCOUNT =
   'ADR-0008 follow-on, row 13: "cross-account 404"; row 13: "A resource of another account answers 404"';
@@ -42,6 +48,7 @@ const TOKEN_TTL_MS = 5 * MINUTE_MS;
 const ACCT_A = 'acct-a';
 const ACCT_B = 'acct-b';
 const SECRET = 'current-secret-0123456789abcdef';
+const PINO_ERROR_LEVEL = 50;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BUCKETS: BucketConfig = {
   prCapacity: 20,
@@ -83,6 +90,8 @@ const UNKNOWN_STEP_TYPE = definitionFor('pricing', [
   ACK,
   { id: 'x', type: 'send_email', text: 'hi' },
 ]);
+// A field the current strict parser does not know, as a newer deploy could have stored before a rollback.
+const BROKEN_PRICING = { ...(PRICING as Record<string, unknown>), addedLater: true };
 const SECOND_DM_BEFORE_ANSWER = definitionFor('pricing', [
   ACK,
   { id: 'hello', type: 'send_message', text: 'Hi!' },
@@ -123,18 +132,25 @@ const END_REASON_BY_STATUS: Record<RunStatus, RunEndReason | null> = {
 };
 
 const clock = new FakeClock(T0);
+const logLines: string[] = [];
 let tdb: TestDatabase;
 let app: FastifyInstance;
 
 beforeAll(async () => {
   tdb = await startTestDatabase();
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      logLines.push(chunk.toString('utf8'));
+      callback();
+    },
+  });
   app = Fastify();
   await app.register(managementPlugin, {
     routes: [
       createAutomationRoutes({
         db: tdb.db,
         clock,
-        log: pino({ level: 'silent' }),
+        log: pino({ level: 'error' }, sink),
         buckets: BUCKETS,
       }),
     ],
@@ -156,6 +172,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await tdb.reset();
   clock.set(T0);
+  logLines.length = 0;
 });
 
 function call(
@@ -276,6 +293,12 @@ function jobRows() {
 
 function automationRows() {
   return tdb.sql.selectFrom('automations').selectAll().orderBy('id').execute();
+}
+
+function errorLogs(): Array<Record<string, unknown>> {
+  return logLines
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((entry) => entry['level'] === PINO_ERROR_LEVEL);
 }
 
 function accountRowsOf(accountId: string) {
@@ -417,6 +440,114 @@ describe(`${ADR_0003_OVERLAP}`, () => {
   });
 });
 
+describe(`${ADR_0003_OVERLAP}; ${ADR_0003_REPARSE}`, () => {
+  async function breakStoredDefinition(versionId: string): Promise<void> {
+    await tdb.sql
+      .updateTable('automation_versions')
+      .set({ definition: BROKEN_PRICING })
+      .where('id', '=', versionId)
+      .execute();
+  }
+
+  // Two enabled automations on the pricing keyword; the first one's stored definition no longer parses.
+  async function seedBrokenAndValid(): Promise<{ broken: CreateJson; valid: CreateJson }> {
+    const broken = await create('Broken', PRICING);
+    const valid = await create('Valid', PRICING);
+    await breakStoredDefinition(broken.automation.currentVersionId);
+    // Guards against the seed silently parsing once the schema accepts the extra field.
+    expect(parseStoredDefinition(BROKEN_PRICING).ok).toBe(false);
+    logLines.length = 0;
+    return { broken, valid };
+  }
+
+  it('a create still answers 201 with warnings for the parsable automations when another enabled automation does not parse', async () => {
+    const { valid } = await seedBrokenAndValid();
+
+    const created = await create('New', PRICING);
+
+    expect(created.version).toBe(1);
+    expect(created.warnings).toEqual([
+      { automationId: valid.automation.id, name: 'Valid', keyword: 'pricing' },
+    ]);
+    expect(await automationRows()).toHaveLength(3);
+  });
+
+  it('the skipped automation is logged at error with its automation id and the parse error', async () => {
+    const { broken, valid } = await seedBrokenAndValid();
+
+    await create('New', PRICING);
+
+    const errors = errorLogs();
+    expect(errors).toHaveLength(1);
+    const entry = required(errors[0], 'an error log entry');
+    expect(entry).toMatchObject({
+      level: PINO_ERROR_LEVEL,
+      account_id: ACCT_A,
+      automation_id: broken.automation.id,
+    });
+    expect(typeof entry['parse_error']).toBe('string');
+    expect(String(entry['parse_error'])).toMatch(/\S/);
+    expect(errors.some((entry) => entry['automation_id'] === valid.automation.id)).toBe(false);
+  });
+
+  it('a publish still answers 201 with warnings for the parsable automations', async () => {
+    const demo = await create('Demo', DEMO);
+    const { broken, valid } = await seedBrokenAndValid();
+
+    const published = await publish(demo.automation.id, PRICING);
+
+    expect(published).toEqual({
+      version: 2,
+      warnings: [{ automationId: valid.automation.id, name: 'Valid', keyword: 'pricing' }],
+    });
+    const errors = errorLogs();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ automation_id: broken.automation.id });
+    expect(await versionsOf(demo.automation.id)).toHaveLength(2);
+  });
+
+  // The registry is process-global and never reset between tests, so callers compare deltas.
+  async function reparseFailures(): Promise<number> {
+    return (await metrics.definitionReparseFailuresTotal.get()).values[0]?.value ?? 0;
+  }
+
+  it('a create that skips one automation that does not parse counts one definition_reparse_failures_total', async () => {
+    await seedBrokenAndValid();
+    const before = await reparseFailures();
+
+    await create('New', PRICING);
+
+    expect((await reparseFailures()) - before).toBe(1);
+  });
+
+  it('a publish that skips one automation that does not parse counts one definition_reparse_failures_total', async () => {
+    const demo = await create('Demo', DEMO);
+    await seedBrokenAndValid();
+    const before = await reparseFailures();
+
+    await publish(demo.automation.id, PRICING);
+
+    expect((await reparseFailures()) - before).toBe(1);
+  });
+
+  it('two automations that do not parse are each logged at error and counted, and the parsable one still warns', async () => {
+    const otherBroken = await create('Broken too', PRICING);
+    await breakStoredDefinition(otherBroken.automation.currentVersionId);
+    const { broken, valid } = await seedBrokenAndValid();
+    const before = await reparseFailures();
+
+    const created = await create('New', PRICING);
+
+    expect(created.warnings).toEqual([
+      { automationId: valid.automation.id, name: 'Valid', keyword: 'pricing' },
+    ]);
+    const loggedIds = errorLogs().map((entry) => entry['automation_id']);
+    expect(loggedIds).toHaveLength(2);
+    expect(new Set(loggedIds)).toEqual(new Set([broken.automation.id, otherBroken.automation.id]));
+    expect((await reparseFailures()) - before).toBe(2);
+  });
+});
+
 describe(`${ADR_0008_ROW_13_PUBLISH}`, () => {
   it('a second publish answers 201 with version 2 and makes it current', async () => {
     const { automation } = await create('Pricing', PRICING);
@@ -491,6 +622,74 @@ describe(`${ADR_0008_ROW_13_PATCH}`, () => {
     expect(jsonOf<ErrorJson>(res, 400).error.code).toBe('invalid_request');
     expect(await getAutomationJson(automation.id)).toEqual(automation);
     expect(await versionsOf(automation.id)).toHaveLength(1);
+  });
+});
+
+describe(`${ADR_0008_ROW_6_NAME}`, () => {
+  const HUNDRED = 'a'.repeat(100);
+  const HUNDRED_AND_ONE = 'a'.repeat(101);
+
+  it.each([
+    ['exactly 100 characters', HUNDRED],
+    ['100 characters with surrounding spaces', `  ${HUNDRED}  `],
+  ])('a create with a name of %s is accepted and stored trimmed', async (_label, name) => {
+    const { automation } = await create(name, PRICING);
+
+    expect(automation.name).toBe(HUNDRED);
+  });
+
+  it('a create with a name of 101 characters answers 400 invalid_request and writes nothing', async () => {
+    const res = await call('POST', '/v1/automations', {
+      body: { name: HUNDRED_AND_ONE, definition: PRICING },
+    });
+
+    const { error } = jsonOf<ErrorJson>(res, 400);
+    expect(error.code).toBe('invalid_request');
+    // The issue path names the failing field.
+    expect(JSON.stringify(error.details)).toContain('"name"');
+    expect(await automationRows()).toEqual([]);
+    expect(await accountRowsOf(ACCT_A)).toEqual([]);
+  });
+
+  it('a rename to exactly 100 characters is accepted', async () => {
+    const { automation } = await create('Pricing', PRICING);
+
+    const patched = jsonOf<AutomationJson>(
+      await call('PATCH', `/v1/automations/${automation.id}`, { body: { name: HUNDRED } }),
+      200,
+    );
+
+    expect(patched.name).toBe(HUNDRED);
+    expect(await getAutomationJson(automation.id)).toEqual(patched);
+  });
+
+  it('a rename to 101 characters answers 400 invalid_request and changes nothing', async () => {
+    const { automation } = await create('Pricing', PRICING);
+
+    const res = await call('PATCH', `/v1/automations/${automation.id}`, {
+      body: { name: HUNDRED_AND_ONE },
+    });
+
+    expect(jsonOf<ErrorJson>(res, 400).error.code).toBe('invalid_request');
+    expect(await getAutomationJson(automation.id)).toEqual(automation);
+  });
+
+  // Each emoji is two UTF-16 units; a limit on .length would reject 100 of them.
+  it('a create with a name of 100 astral-plane characters is accepted', async () => {
+    const name = '😀'.repeat(100);
+
+    const { automation } = await create(name, PRICING);
+
+    expect(automation.name).toBe(name);
+  });
+
+  it('a create with a name of 101 astral-plane characters answers 400 invalid_request', async () => {
+    const res = await call('POST', '/v1/automations', {
+      body: { name: '😀'.repeat(101), definition: PRICING },
+    });
+
+    expect(jsonOf<ErrorJson>(res, 400).error.code).toBe('invalid_request');
+    expect(await automationRows()).toEqual([]);
   });
 });
 
