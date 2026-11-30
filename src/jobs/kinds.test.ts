@@ -281,8 +281,8 @@ describe(`${ADR_0001_PAYLOAD_V}: v1 body schemas`, () => {
 });
 
 describe(`${ADR_0001_UNKNOWN_V}: dead reasons`, () => {
-  it('lists max_attempts and unknown_payload_v', () => {
-    expect(DEAD_REASONS).toEqual(['max_attempts', 'unknown_payload_v']);
+  it('lists max_attempts, unknown_payload_v and malformed_payload', () => {
+    expect(DEAD_REASONS).toEqual(['max_attempts', 'unknown_payload_v', 'malformed_payload']);
   });
 });
 

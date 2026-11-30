@@ -23,7 +23,7 @@ import { KIND_SPECS, SEND_KINDS, stepKey, type JobKind } from './kinds.ts';
 import type { ClaimedJob, DeadJobInfo, OnDeadHook } from './port.ts';
 import { enqueue } from './enqueue.ts';
 import { registerOnDead } from './dead.ts';
-import { MalformedJobPayload, claim } from './claim.ts';
+import { claim } from './claim.ts';
 
 // The onDead registry is per test file and has no unregister, so subscription_check is registered
 // once in beforeAll and send_prompt is deliberately never registered.
@@ -35,7 +35,9 @@ const ADR_0001_INDEX =
 const ADR_0001_PAUSE =
   'ADR-0001: "Claim skips send kinds of paused and `paused_abuse` accounts, and all send kinds while `\'*\'` is paused."';
 const MALFORMED =
-  'A row whose stored `payload` has no valid `envelope` makes `claim` reject with `MalformedJobPayload` naming the job id.';
+  'A row whose stored `payload` has no valid `envelope` ends `dead` with reason `malformed_payload`, and the batch still returns the valid jobs.';
+const ADR_0001_DEAD_LINE =
+  'ADR-0001: "a `dead` job logs an error line with `kind`, `dedupe_key` and `run_id` (if any)"';
 const CARRIES =
   'A claimed job carries `body`, `envelope`, `payloadV`, `leaseToken` and `leaseUntil = now + leaseMs` from the row.';
 const NO_HOOK =
@@ -53,6 +55,11 @@ const BUCKETS = { prCapacity: 10, prRefillPerHour: 10, sendCapacity: 10, sendRef
 const BLOCK_DEADLINE_MS = 3_000;
 const DONE_ROWS = 20_000;
 const PINO_ERROR = 50;
+const DEAD_LINE_MSG = 'job dead';
+const PAYLOAD_SENTINEL = 'p-sentinel-9c1e';
+
+const malformedError = (id: string, detail: string): string =>
+  `claim: job ${id} has a malformed payload: ${detail}`;
 
 type Line = Record<string, unknown>;
 type Capture = { logger: Logger; lines: () => Line[]; raw: () => string };
@@ -64,7 +71,8 @@ const hookCalls: Array<{
   job: DeadJobInfo;
   now: Date;
   statusInTx: string;
-  deadCountInHook: number;
+  deadCountsInHook: { max_attempts: number; malformed_payload: number };
+  errorLinesInHook: number;
 }> = [];
 
 function isRecord(v: unknown): v is Line {
@@ -98,14 +106,35 @@ async function deadCount(kind: string, reason: string): Promise<number> {
   return values.find((v) => v.labels.kind === kind && v.labels.reason === reason)?.value ?? 0;
 }
 
+function errorLines(jobId: string): Line[] {
+  return logs.lines().filter((l) => l['level'] === PINO_ERROR && l['job_id'] === jobId);
+}
+
+function expectOneDeadLine(
+  jobId: string,
+  want: { job_kind: string; dedupe_key: string; reason: string; run_id?: string },
+): void {
+  const lines = errorLines(jobId);
+  expect(lines).toHaveLength(1);
+  const line = required(lines[0], `the dead line for ${jobId}`);
+  expect(line).toMatchObject({ level: PINO_ERROR, msg: DEAD_LINE_MSG, job_id: jobId, ...want });
+  // run_id appears only when the envelope has one.
+  expect(Object.hasOwn(line, 'run_id')).toBe(want.run_id !== undefined);
+}
+
 const recordingHook: OnDeadHook = async (tx, job, now) => {
   const row = await sqlOf(tx)
     .selectFrom('jobs')
     .select('status')
     .where('id', '=', job.id)
     .executeTakeFirstOrThrow();
-  const deadCountInHook = await deadCount(job.kind, 'max_attempts');
-  hookCalls.push({ job, now, statusInTx: row.status, deadCountInHook });
+  const deadCountsInHook = {
+    max_attempts: await deadCount(job.kind, 'max_attempts'),
+    malformed_payload: await deadCount(job.kind, 'malformed_payload'),
+  };
+  // Still inside the claim transaction, so a dead line here would precede the commit.
+  const errorLinesInHook = errorLines(job.id).length;
+  hookCalls.push({ job, now, statusInTx: row.status, deadCountsInHook, errorLinesInHook });
 };
 
 beforeAll(async () => {
@@ -302,8 +331,10 @@ describe(`${ADR_0001_CLAIM}`, () => {
     const got = await claimAt(deadAt);
 
     expect(got).toEqual([]);
+    // The exhausted reclaim does not take a fourth attempt, so the row stores the budget it used.
     expect(await jobRow(id)).toMatchObject({
       status: 'dead',
+      attempts: 3,
       last_error: LEASE_EXHAUSTED,
       finished_at: deadAt,
       lease_token: null,
@@ -315,14 +346,21 @@ describe(`${ADR_0001_CLAIM}`, () => {
     expect(call.now).toEqual(deadAt);
     // The hook saw its own uncommitted dead mark: it ran inside the claim's marking transaction.
     expect(call.statusInTx).toBe('dead');
-    // The counter is bumped after commit, so it had not moved yet while the hook ran.
-    expect(call.deadCountInHook).toBe(before);
+    // The counter and the dead line come after commit, so neither existed while the hook ran.
+    expect(call.deadCountsInHook.max_attempts).toBe(before);
+    expect(call.errorLinesInHook).toBe(0);
     expect(await deadCount('subscription_check', 'max_attempts')).toBe(before + 1);
+    expectOneDeadLine(id, {
+      job_kind: 'subscription_check',
+      dedupe_key: `seed:${id}`,
+      reason: 'max_attempts',
+    });
 
     clock.advance(LEASE_MS + 1);
     expect(await claimAt(clock.now())).toEqual([]);
     expect(hookCalls).toHaveLength(1);
     expect(await deadCount('subscription_check', 'max_attempts')).toBe(before + 1);
+    expect(errorLines(id)).toHaveLength(1);
   });
 
   it('claims in ORDER BY priority, run_at and only jobs with run_at <= now', async () => {
@@ -424,6 +462,101 @@ describe(`${ADR_0001_CLAIM}`, () => {
       expect(await jobRow(id)).toMatchObject({ status: 'queued', attempts: 0 });
     },
   );
+});
+
+describe(`${ADR_0001_DEAD_LINE}`, () => {
+  const INBOX_MAX = KIND_SPECS.process_inbox.maxAttempts;
+
+  it('an exhausted reclaim logs one error line with kind, dedupe_key, run_id and reason after commit, never the payload', async () => {
+    const { id } = await seedJob({
+      kind: 'process_inbox',
+      status: 'running',
+      attempts: INBOX_MAX,
+      payload: {
+        envelope: { runId: 'r-dead-1', accountId: ACCT_A },
+        body: { inboxEventId: PAYLOAD_SENTINEL },
+      },
+    });
+    const before = await deadCount('process_inbox', 'max_attempts');
+
+    expect(await claimAt(T0)).toEqual([]);
+
+    expect(await jobRow(id)).toMatchObject({ status: 'dead', attempts: INBOX_MAX });
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      run_id: 'r-dead-1',
+      reason: 'max_attempts',
+    });
+    expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(before + 1);
+  });
+
+  it('only a reclaimed running job at max_attempts is dead-marked; a queued job at the budget is still claimed', async () => {
+    const { id } = await seedJob({ kind: 'process_inbox', attempts: INBOX_MAX });
+    const exhaustedBefore = await deadCount('process_inbox', 'max_attempts');
+    const malformedBefore = await deadCount('process_inbox', 'malformed_payload');
+
+    const got = await claimAt(T0);
+
+    expect(ids(got)).toEqual([id]);
+    const job = required(got[0], 'the claimed job');
+    expect(job.attempts).toBe(INBOX_MAX + 1);
+    expect(job.leaseToken).toMatch(UUID_RE);
+    expect(await jobRow(id)).toMatchObject({
+      status: 'running',
+      attempts: INBOX_MAX + 1,
+      lease_token: job.leaseToken,
+      last_error: null,
+    });
+    expect(errorLines(id)).toEqual([]);
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(exhaustedBefore);
+    expect(await deadCount('process_inbox', 'malformed_payload')).toBe(malformedBefore);
+  });
+
+  it('a claim whose transaction rolls back after a dead mark logs no dead line and counts nothing', async () => {
+    const { id, leaseToken } = await seedJob({
+      kind: 'process_inbox',
+      status: 'running',
+      attempts: INBOX_MAX,
+    });
+    const before = await deadCount('process_inbox', 'max_attempts');
+    // A deferred trigger fails the COMMIT itself, after markDead's savepoint was released.
+    await tdb.pool.query(`
+      CREATE FUNCTION claim_test_fail_dead() RETURNS trigger LANGUAGE plpgsql
+      AS $$BEGIN RAISE EXCEPTION 'forced commit failure'; END$$`);
+    try {
+      await tdb.pool.query(`
+        CREATE CONSTRAINT TRIGGER claim_test_fail_dead AFTER UPDATE ON jobs
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status = 'dead')
+        EXECUTE FUNCTION claim_test_fail_dead()`);
+
+      await expect(claimAt(T0)).rejects.toThrow(/forced commit failure/);
+
+      expect(await jobRow(id)).toMatchObject({
+        status: 'running',
+        attempts: INBOX_MAX,
+        lease_token: leaseToken,
+        last_error: null,
+      });
+      expect(errorLines(id)).toEqual([]);
+      expect(await deadCount('process_inbox', 'max_attempts')).toBe(before);
+    } finally {
+      // reset() truncates but never drops triggers, so a leak would fail every later dead mark.
+      await tdb.pool.query('DROP TRIGGER IF EXISTS claim_test_fail_dead ON jobs');
+      await tdb.pool.query('DROP FUNCTION IF EXISTS claim_test_fail_dead()');
+    }
+
+    expect(await claimAt(T0)).toEqual([]);
+
+    expect((await jobRow(id)).status).toBe('dead');
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      reason: 'max_attempts',
+    });
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(before + 1);
+  });
 });
 
 describe(`${ADR_0001_INDEX}`, () => {
@@ -630,33 +763,221 @@ describe(`${ADR_0001_PAUSE}`, () => {
 });
 
 describe(`${MALFORMED}`, () => {
-  const MALFORMED_CASES: Array<{ status: 'queued' | 'running'; what: string; payload: unknown }> = [
-    { status: 'queued', what: 'no envelope', payload: { body: {} } },
-    { status: 'queued', what: 'a null envelope', payload: { envelope: null, body: {} } },
-    { status: 'queued', what: 'an array envelope', payload: { envelope: [], body: {} } },
-    { status: 'queued', what: 'a numeric runId', payload: { envelope: { runId: 7 }, body: {} } },
-    { status: 'queued', what: 'a numeric waitId', payload: { envelope: { waitId: 3 }, body: {} } },
+  const NOT_AN_OBJECT = 'envelope is not an object';
+  const body = { note: PAYLOAD_SENTINEL };
+  const MALFORMED_CASES: Array<{
+    status: 'queued' | 'running';
+    attempts: number;
+    what: string;
+    payload: unknown;
+    detail: string;
+  }> = [
     {
       status: 'queued',
-      what: 'a numeric accountId',
-      payload: { envelope: { accountId: 1 }, body: {} },
+      attempts: 1,
+      what: 'no envelope',
+      payload: { body },
+      detail: NOT_AN_OBJECT,
     },
-    { status: 'running', what: 'no envelope', payload: { body: {} } },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'a null envelope',
+      payload: { envelope: null, body },
+      detail: NOT_AN_OBJECT,
+    },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'an array envelope',
+      payload: { envelope: [], body },
+      detail: NOT_AN_OBJECT,
+    },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'a numeric runId',
+      payload: { envelope: { runId: 7 }, body },
+      detail: 'envelope.runId is not a string',
+    },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'a numeric waitId',
+      payload: { envelope: { waitId: 3 }, body },
+      detail: 'envelope.waitId is not a string',
+    },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'a numeric accountId',
+      payload: { envelope: { accountId: 1 }, body },
+      detail: 'envelope.accountId is not a string',
+    },
+    {
+      status: 'running',
+      attempts: 2,
+      what: 'no envelope',
+      payload: { body },
+      detail: NOT_AN_OBJECT,
+    },
+    {
+      status: 'queued',
+      attempts: 1,
+      what: 'no body',
+      payload: { envelope: { note: PAYLOAD_SENTINEL } },
+      detail: 'expected an object with envelope and body',
+    },
   ];
 
   it.each(MALFORMED_CASES)(
-    'a $status row with $what rejects with MalformedJobPayload naming the job id',
-    async ({ status, payload }) => {
+    'a $status row with $what ends dead with malformed_payload and the valid sibling is still claimed',
+    async ({ status, attempts, payload, detail }) => {
       // A running row has an expired lease by default, so it is reached through the reclaim branch.
       const { id } = await seedJob({ kind: 'process_inbox', status, payload });
+      const sibling = await seedJob({ kind: 'process_inbox' });
+      const before = await deadCount('process_inbox', 'malformed_payload');
 
-      const attempt = claimAt(T0);
+      const got = await claimAt(T0);
 
-      await expect(attempt).rejects.toBeInstanceOf(MalformedJobPayload);
-      await expect(attempt).rejects.toBeInstanceOf(Error);
-      await expect(attempt).rejects.toThrow(id);
+      expect(ids(got)).toEqual([sibling.id]);
+      expect(await jobRow(sibling.id)).toMatchObject({
+        status: 'running',
+        lease_token: required(got[0], 'the sibling').leaseToken,
+      });
+      // The lease took one attempt before the mark, and the mark keeps it.
+      const row = await jobRow(id);
+      expect(row).toMatchObject({
+        status: 'dead',
+        attempts,
+        last_error: malformedError(id, detail),
+        finished_at: T0,
+        lease_token: null,
+        lease_until: null,
+      });
+      expect(row.last_error).not.toContain(PAYLOAD_SENTINEL);
+      expect(await deadCount('process_inbox', 'malformed_payload')).toBe(before + 1);
+      // The tolerant envelope drops a non-string runId, so no run_id reaches the line.
+      expectOneDeadLine(id, {
+        job_kind: 'process_inbox',
+        dedupe_key: `seed:${id}`,
+        reason: 'malformed_payload',
+      });
+      expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
     },
   );
+
+  it('a malformed row with a valid string runId still reports run_id in its dead line', async () => {
+    const { id } = await seedJob({
+      kind: 'process_inbox',
+      payload: { envelope: { runId: 'r-malformed-1', accountId: 1 }, body },
+    });
+    const before = await deadCount('process_inbox', 'malformed_payload');
+
+    expect(await claimAt(T0)).toEqual([]);
+
+    expect(await jobRow(id)).toMatchObject({
+      status: 'dead',
+      attempts: 1,
+      last_error: malformedError(id, 'envelope.accountId is not a string'),
+    });
+    expect(await deadCount('process_inbox', 'malformed_payload')).toBe(before + 1);
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      run_id: 'r-malformed-1',
+      reason: 'malformed_payload',
+    });
+    expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+  });
+
+  it('a malformed subscription_check runs its onDead hook in the claim transaction with the tolerant envelope', async () => {
+    const { id } = await seedJob({
+      kind: 'subscription_check',
+      payload: { envelope: { runId: 7, accountId: ACCT_A }, body: { accountId: ACCT_A } },
+    });
+    const before = await deadCount('subscription_check', 'malformed_payload');
+
+    expect(await claimAt(T0)).toEqual([]);
+
+    expect(hookCalls).toHaveLength(1);
+    const call = required(hookCalls[0], 'the onDead call');
+    expect(call.job).toMatchObject({
+      id,
+      kind: 'subscription_check',
+      lastError: malformedError(id, 'envelope.runId is not a string'),
+    });
+    expect(call.job.envelope).toStrictEqual({ accountId: ACCT_A });
+    expect(call.statusInTx).toBe('dead');
+    expect(call.deadCountsInHook.malformed_payload).toBe(before);
+    expect(call.errorLinesInHook).toBe(0);
+    expect(await deadCount('subscription_check', 'malformed_payload')).toBe(before + 1);
+    expectOneDeadLine(id, {
+      job_kind: 'subscription_check',
+      dedupe_key: `seed:${id}`,
+      reason: 'malformed_payload',
+    });
+  });
+
+  it('a hookless send kind with a malformed payload stays running, logs one error line without the payload and the batch returns the rest', async () => {
+    // send_prompt never gets an onDead hook in this file, and acct-a has no accounts row to pause it.
+    const { id } = await seedJob({
+      kind: 'send_prompt',
+      payload: { body: { waitId: PAYLOAD_SENTINEL } },
+    });
+    const inbox = await seedJob({ kind: 'process_inbox' });
+    const before = await deadCount('send_prompt', 'malformed_payload');
+
+    const got = await claimAt(T0);
+
+    expect(ids(got)).toEqual([inbox.id]);
+    const row = await jobRow(id);
+    expect(row).toMatchObject({
+      status: 'running',
+      attempts: 1,
+      last_error: null,
+      finished_at: null,
+    });
+    expect(row.lease_token).toMatch(UUID_RE);
+    const lines = errorLines(id);
+    expect(lines).toHaveLength(1);
+    const line = required(lines[0], 'the markDead failure line');
+    expect(line).toMatchObject({
+      job_id: id,
+      job_kind: 'send_prompt',
+      reason: 'malformed_payload',
+    });
+    expect(line['msg']).not.toBe(DEAD_LINE_MSG);
+    expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+    expect(await deadCount('send_prompt', 'malformed_payload')).toBe(before);
+  });
+
+  it('a row both malformed and exhausted ends dead with malformed_payload, not max_attempts', async () => {
+    const max = KIND_SPECS.process_inbox.maxAttempts;
+    const { id } = await seedJob({
+      kind: 'process_inbox',
+      status: 'running',
+      attempts: max,
+      payload: { body: {} },
+    });
+    const malformedBefore = await deadCount('process_inbox', 'malformed_payload');
+    const exhaustedBefore = await deadCount('process_inbox', 'max_attempts');
+
+    expect(await claimAt(T0)).toEqual([]);
+
+    expect(await jobRow(id)).toMatchObject({
+      status: 'dead',
+      attempts: max,
+      last_error: malformedError(id, NOT_AN_OBJECT),
+    });
+    expect(await deadCount('process_inbox', 'malformed_payload')).toBe(malformedBefore + 1);
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(exhaustedBefore);
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      reason: 'malformed_payload',
+    });
+  });
 });
 
 describe(`${CARRIES}`, () => {
@@ -765,17 +1086,19 @@ describe(`${NO_HOOK}`, () => {
         lease_token: job.leaseToken,
       });
     }
-    const errorLines = logs
+    const errorJson = logs
       .lines()
       .filter((l) => l['level'] === PINO_ERROR)
       .map((l) => JSON.stringify(l));
     for (const { id, kind } of exhausted) {
+      // The exhausted reclaim keeps attempts at the budget instead of taking one more.
       expect(await jobRow(id)).toMatchObject({
         status: 'running',
+        attempts: KIND_SPECS[kind].maxAttempts,
         last_error: null,
         finished_at: null,
       });
-      const lines = errorLines.filter((l) => l.includes(id));
+      const lines = errorJson.filter((l) => l.includes(id));
       expect(lines).toHaveLength(1);
       expect(required(lines[0], `the error line for ${id}`)).toContain(kind);
     }
