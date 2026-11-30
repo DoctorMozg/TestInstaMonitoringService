@@ -2,19 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { sql, type Expression, type ExpressionBuilder, type SqlBool } from 'kysely';
 import type { Logger } from 'pino';
 import { sqlOf, withTx, type Db, type Tx } from '#db/connection';
+import type { Platform } from '#db/enums';
 import type { DB, Json } from '#db/types';
 import { PostCommit } from '#shared/post-commit';
 import { metrics } from '#shared/metrics';
 import { SEND_KINDS } from './kinds.ts';
-import { markDead } from './dead.ts';
+import { markDead, type DeadReason } from './dead.ts';
 import type { ClaimedJob, JobEnvelope } from './port.ts';
-
-export class MalformedJobPayload extends Error {
-  constructor(jobId: string, detail: string) {
-    super(`claim: job ${jobId} has a malformed payload: ${detail}`);
-    this.name = 'MalformedJobPayload';
-  }
-}
 
 type Candidate = {
   id: string;
@@ -39,6 +33,10 @@ type ClaimedRow = {
   created_at: Date;
 };
 
+type PayloadRead =
+  { ok: true; envelope: JobEnvelope; body: unknown } | { ok: false; detail: string };
+
+const PLATFORM: Platform = 'instagram';
 const APP_ACCOUNT_ID = '*';
 const GATED_SEND_STATES = ['paused_abuse', 'reauth_required'] as const;
 const ENVELOPE_FIELDS = ['runId', 'waitId', 'accountId'] as const;
@@ -61,26 +59,26 @@ function assertParams(now: Date, limit: number, leaseMs: number): void {
 }
 
 // Strict, unlike dead.ts: a job handed out with a guessed envelope would act on the wrong run.
-function readPayload(jobId: string, payload: unknown): { envelope: JobEnvelope; body: unknown } {
+function readPayload(payload: unknown): PayloadRead {
   if (!isRecord(payload) || !Object.hasOwn(payload, 'body')) {
-    throw new MalformedJobPayload(jobId, 'expected an object with envelope and body');
+    return { ok: false, detail: 'expected an object with envelope and body' };
   }
   const stored = payload['envelope'];
-  if (!isRecord(stored)) throw new MalformedJobPayload(jobId, 'envelope is not an object');
+  if (!isRecord(stored)) return { ok: false, detail: 'envelope is not an object' };
   const envelope: JobEnvelope = {};
   for (const field of ENVELOPE_FIELDS) {
     const v = stored[field];
     if (v === undefined) continue;
-    if (typeof v !== 'string') {
-      throw new MalformedJobPayload(jobId, `envelope.${field} is not a string`);
-    }
+    if (typeof v !== 'string') return { ok: false, detail: `envelope.${field} is not a string` };
     envelope[field] = v;
   }
-  return { envelope, body: payload['body'] };
+  return { ok: true, envelope, body: payload['body'] };
 }
 
-function toClaimedJob(row: ClaimedRow): ClaimedJob {
-  const { envelope, body } = readPayload(row.id, row.payload);
+function toClaimedJob(
+  row: ClaimedRow,
+  { envelope, body }: { envelope: JobEnvelope; body: unknown },
+): ClaimedJob {
   return {
     id: row.id,
     kind: row.kind,
@@ -106,6 +104,7 @@ function notPaused(now: Date) {
       eb
         .selectFrom('accounts')
         .select(sql.lit(1).as('one'))
+        .where('accounts.platform', '=', PLATFORM)
         .where('accounts.account_id', '=', APP_ACCOUNT_ID)
         .where('accounts.sends_paused_until', '>', now),
     );
@@ -113,6 +112,7 @@ function notPaused(now: Date) {
       eb
         .selectFrom('accounts')
         .select(sql.lit(1).as('one'))
+        .where('accounts.platform', '=', PLATFORM)
         .whereRef('accounts.account_id', '=', 'jobs.account_id')
         .where((a) =>
           a.or([
@@ -183,12 +183,15 @@ async function lease(
 ): Promise<ClaimedRow[]> {
   const ids = candidates.map((c) => c.id);
   const tokens = candidates.map(() => randomUUID());
+  const exhausted = candidates.map(isExhausted);
   // The rows are locked by lockCandidates; unnest pairs each id with its app-generated token.
+  // Exhausted reclaims keep their attempts, so a dead-at-claim row stores the budget it used.
   const { rows } = await sql<ClaimedRow>`
     UPDATE jobs
-    SET status = 'running', attempts = jobs.attempts + 1, lease_token = v.token,
-      lease_until = ${leaseUntil}
-    FROM unnest(${ids}::uuid[], ${tokens}::uuid[]) AS v(id, token)
+    SET status = 'running', attempts = jobs.attempts + CASE WHEN v.exhausted THEN 0 ELSE 1 END,
+      lease_token = v.token, lease_until = ${leaseUntil}
+    FROM unnest(${ids}::uuid[], ${tokens}::uuid[], ${exhausted}::boolean[])
+      AS v(id, token, exhausted)
     WHERE jobs.id = v.id
     RETURNING jobs.id, jobs.kind, jobs.payload, jobs.payload_v, jobs.account_id, jobs.attempts,
       jobs.max_attempts, jobs.lease_token, jobs.lease_until, jobs.dedupe_key,
@@ -211,19 +214,25 @@ export async function claim(
     const rows = await lease(tx, candidates, leaseUntil);
     const byId = new Map(rows.map((r) => [r.id, r]));
 
+    const ctx = { now, log, post };
     const jobs: ClaimedJob[] = [];
     for (const c of candidates) {
       const row = byId.get(c.id);
       if (row === undefined) throw new Error(`claim: locked job ${c.id} was not leased`);
-      // Exhausted rows take the fresh lease too, so a failing mark is retried once per lease
-      // rather than on every poll.
-      if (c.status === 'running' && c.attempts >= c.maxAttempts) {
-        if (await markExhausted(tx, row, now, log)) {
-          post.add(() => metrics.jobsDeadTotal.inc({ kind: row.kind, reason: 'max_attempts' }));
-        }
+      const read = readPayload(row.payload);
+      // Malformed wins over exhausted: the corrupt payload is the cause worth reporting.
+      if (!read.ok) {
+        const lastError = `claim: job ${row.id} has a malformed payload: ${read.detail}`;
+        await markDeadAtClaim(tx, row, { reason: 'malformed_payload', lastError }, ctx);
         continue;
       }
-      jobs.push(toClaimedJob(row));
+      // Exhausted rows take the fresh lease too, so a failing mark is retried once per lease
+      // rather than on every poll.
+      if (isExhausted(c)) {
+        await markDeadAtClaim(tx, row, { reason: 'max_attempts', lastError: EXHAUSTED_ERROR }, ctx);
+        continue;
+      }
+      jobs.push(toClaimedJob(row, read));
     }
     return jobs;
   });
@@ -232,20 +241,44 @@ export async function claim(
   return claimed;
 }
 
-// True when the job is now dead; a failed mark rolls back to markDead's savepoint.
-async function markExhausted(tx: Tx, row: ClaimedRow, now: Date, log: Logger): Promise<boolean> {
-  const ctx = { job_id: row.id, job_kind: row.kind };
+function isExhausted(c: Candidate): boolean {
+  return c.status === 'running' && c.attempts >= c.maxAttempts;
+}
+
+// On failure the job stays running under its fresh lease; counter and dead line wait for commit.
+async function markDeadAtClaim(
+  tx: Tx,
+  row: ClaimedRow,
+  mark: { reason: DeadReason; lastError: string },
+  ctx: { now: Date; log: Logger; post: PostCommit },
+): Promise<void> {
+  const base = { job_id: row.id, job_kind: row.kind, reason: mark.reason };
   try {
     const outcome = await markDead(
       tx,
       { id: row.id, leaseToken: row.lease_token },
-      { reason: 'max_attempts', lastError: EXHAUSTED_ERROR, now },
+      { ...mark, now: ctx.now },
     );
-    if (outcome.result === 'ok') return true;
-    log.warn(ctx, 'claim: exhausted job lost its lease before markDead');
-    return false;
+    if (outcome.dead === undefined) {
+      ctx.log.warn(base, 'claim: job lost its lease before markDead');
+      return;
+    }
+    const dead = outcome.dead;
+    ctx.post.add(() => {
+      metrics.jobsDeadTotal.inc({ kind: dead.kind, reason: dead.reason });
+      ctx.log.error(
+        {
+          job_id: dead.id,
+          job_kind: dead.kind,
+          dedupe_key: dead.dedupeKey,
+          ...(dead.envelope.runId === undefined ? {} : { run_id: dead.envelope.runId }),
+          reason: dead.reason,
+        },
+        'job dead',
+      );
+    });
   } catch (err) {
-    log.error({ ...ctx, err }, 'claim: markDead failed for an exhausted job; left running');
-    return false;
+    // markDead's savepoint already restored the transaction, so the rest of the batch proceeds.
+    ctx.log.error({ ...base, err }, 'claim: markDead failed; job left running');
   }
 }

@@ -29,7 +29,7 @@ export function isSendKind(kind: string): kind is SendKind {
   return (SEND_KINDS as readonly string[]).includes(kind);
 }
 
-export const DEAD_REASONS = ['max_attempts', 'unknown_payload_v'] as const;
+export const DEAD_REASONS = ['max_attempts', 'unknown_payload_v', 'malformed_payload'] as const;
 
 const id = z.string().min(1);
 const daySchema = z.iso.date();
