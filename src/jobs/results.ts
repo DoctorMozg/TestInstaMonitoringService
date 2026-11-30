@@ -1,3 +1,4 @@
+import { sql } from 'kysely';
 import { sqlOf, type Tx } from '#db/connection';
 import { metrics } from '#shared/metrics';
 import type { PostCommit } from '#shared/post-commit';
@@ -57,6 +58,7 @@ export async function complete(tx: Tx, lease: JobLease, now: Date): Promise<Fenc
     .updateTable('jobs')
     .set({
       status: 'done',
+      attempt_started: false,
       finished_at: now,
       first_released_at: null,
       lease_token: null,
@@ -94,12 +96,13 @@ export async function fail(
     });
   }
 
-  // claim always takes an attempt, so attempts >= 1 here; the floor only guards hand-edited rows.
+  // Backoff needs a positive attempt even for a malformed or hand-edited row.
   const nextRunAt = runAt ?? new Date(now.getTime() + backoffMs(Math.max(row.attempts, 1)));
   const res = await sqlOf(tx)
     .updateTable('jobs')
     .set({
       status: 'queued',
+      attempt_started: false,
       run_at: nextRunAt,
       last_error: err.message,
       lease_token: null,
@@ -118,8 +121,9 @@ export async function reschedule(tx: Tx, lease: JobLease, runAt: Date): Promise<
     .updateTable('jobs')
     .set((eb) => ({
       status: 'queued',
+      attempt_started: false,
       run_at: runAt,
-      attempts: eb('attempts', '-', 1),
+      attempts: sql<number>`CASE WHEN ${eb.ref('attempt_started')} THEN ${eb.ref('attempts')} - 1 ELSE ${eb.ref('attempts')} END`,
       lease_token: null,
       lease_until: null,
     }))
@@ -158,8 +162,9 @@ export async function release(
     .updateTable('jobs')
     .set((eb) => ({
       status: 'queued',
+      attempt_started: false,
       run_at: new Date(now.getTime() + RELEASE_DELAY_MS),
-      attempts: eb('attempts', '-', 1),
+      attempts: sql<number>`CASE WHEN ${eb.ref('attempt_started')} THEN ${eb.ref('attempts')} - 1 ELSE ${eb.ref('attempts')} END`,
       first_released_at: firstReleasedAt ?? now,
       lease_token: null,
       lease_until: null,

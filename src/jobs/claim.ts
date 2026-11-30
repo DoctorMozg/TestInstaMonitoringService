@@ -11,7 +11,6 @@ import type { ClaimedJob, JobEnvelope } from './port.ts';
 
 type Candidate = {
   id: string;
-  status: string;
   attempts: number;
   maxAttempts: number;
 };
@@ -133,7 +132,6 @@ async function lockCandidates(tx: Tx, now: Date, limit: number): Promise<Candida
     .execute();
   return rows.map((r) => ({
     id: r.id,
-    status: r.status,
     attempts: r.attempts,
     maxAttempts: r.max_attempts,
   }));
@@ -146,15 +144,12 @@ async function lease(
 ): Promise<ClaimedRow[]> {
   const ids = candidates.map((c) => c.id);
   const tokens = candidates.map(() => randomUUID());
-  const exhausted = candidates.map(isExhausted);
   // The rows are locked by lockCandidates; unnest pairs each id with its app-generated token.
-  // Exhausted reclaims keep their attempts, so a dead-at-claim row stores the budget it used.
   const { rows } = await sql<ClaimedRow>`
     UPDATE jobs
-    SET status = 'running', attempts = jobs.attempts + CASE WHEN v.exhausted THEN 0 ELSE 1 END,
+    SET status = 'running', attempt_started = false,
       lease_token = v.token, lease_until = ${leaseUntil}
-    FROM unnest(${ids}::uuid[], ${tokens}::uuid[], ${exhausted}::boolean[])
-      AS v(id, token, exhausted)
+    FROM unnest(${ids}::uuid[], ${tokens}::uuid[]) AS v(id, token)
     WHERE jobs.id = v.id
     RETURNING jobs.id, jobs.kind, jobs.payload, jobs.payload_v, jobs.account_id, jobs.attempts,
       jobs.max_attempts, jobs.lease_token, jobs.lease_until, jobs.dedupe_key,
@@ -205,7 +200,7 @@ export async function claim(
 }
 
 function isExhausted(c: Candidate): boolean {
-  return c.status === 'running' && c.attempts >= c.maxAttempts;
+  return c.attempts >= c.maxAttempts;
 }
 
 // On failure the job stays running under its fresh lease; counter and dead line wait for commit.

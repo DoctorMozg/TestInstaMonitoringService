@@ -92,6 +92,7 @@ export interface InboxEvents {
 
 export interface Jobs {
   account_id: string | null;
+  attempt_started: Generated<boolean>;
   attempts: Generated<number>;
   created_at: Timestamp;
   dedupe_key: string | null;

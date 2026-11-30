@@ -208,6 +208,7 @@ describe(`${ADR_0001_ENQUEUE_MANY}`, () => {
       priority: KIND_SPECS.subscription_check.priority,
       run_at: T1,
       attempts: 0,
+      attempt_started: false,
       max_attempts: KIND_SPECS.subscription_check.maxAttempts,
       status: 'queued',
       lease_token: null,

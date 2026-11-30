@@ -24,6 +24,7 @@ import type { ClaimedJob, DeadJobInfo, OnDeadHook } from './port.ts';
 import { enqueue } from './enqueue.ts';
 import { registerOnDead } from './dead.ts';
 import { claim } from './claim.ts';
+import { activate } from './activate.ts';
 
 // The onDead registry is per test file and has no unregister, so subscription_check is registered
 // once in beforeAll and send_prompt is deliberately never registered.
@@ -212,6 +213,7 @@ async function seedJob(s: Seed): Promise<{ id: string; leaseToken: string | null
       attempts: s.attempts ?? (running ? 1 : 0),
       max_attempts: spec.maxAttempts,
       status: s.status ?? 'queued',
+      attempt_started: running,
       lease_token: leaseToken,
       lease_until: running ? (s.leaseUntil ?? EXPIRED_LEASE) : null,
       dedupe_key: `seed:${id}`,
@@ -281,10 +283,18 @@ describe(`${ADR_0001_CLAIM}`, () => {
     expect((await jobRow(locked.id)).status).toBe('queued');
   });
 
-  it('a leased job is not reclaimed until the clock passes lease_until, then comes back with attempts 2 and a fresh lease', async () => {
+  it('reclaiming a reservation preserves the charged attempts and creates a fresh lease', async () => {
     const { id } = await seedJob({ kind: 'process_inbox' });
     const first = required((await claimAt(clock.now()))[0], 'the first claim');
-    expect(first).toMatchObject({ id, attempts: 1 });
+    expect(first).toMatchObject({ id, attempts: 0 });
+    expect(
+      await inTx((tx) =>
+        activate(tx, { id, leaseToken: first.leaseToken }, clock, new AbortController().signal),
+      ),
+    ).toEqual({
+      status: 'activated',
+      attempts: 1,
+    });
 
     clock.advance(LEASE_MS);
     // lease_until < now is strict, so a lease ending exactly now is still held.
@@ -297,13 +307,13 @@ describe(`${ADR_0001_CLAIM}`, () => {
     expect(again).toHaveLength(1);
     const second = required(again[0], 'the reclaim');
     expect(second.id).toBe(id);
-    expect(second.attempts).toBe(2);
+    expect(second.attempts).toBe(1);
     expect(second.leaseToken).toMatch(UUID_RE);
     expect(second.leaseToken).not.toBe(first.leaseToken);
     expect(second.leaseUntil).toEqual(new Date(reclaimNow.getTime() + LEASE_MS));
     expect(await jobRow(id)).toMatchObject({
       status: 'running',
-      attempts: 2,
+      attempts: 1,
       lease_token: second.leaseToken,
       lease_until: second.leaseUntil,
     });
@@ -320,7 +330,15 @@ describe(`${ADR_0001_CLAIM}`, () => {
       const got = await claimAt(clock.now());
       expect(got).toHaveLength(1);
       const job = required(got[0], `claim ${String(attempts)}`);
-      expect(job).toMatchObject({ id, attempts });
+      expect(job).toMatchObject({ id, attempts: attempts - 1 });
+      expect(
+        await inTx((tx) =>
+          activate(tx, { id, leaseToken: job.leaseToken }, clock, new AbortController().signal),
+        ),
+      ).toEqual({
+        status: 'activated',
+        attempts,
+      });
       tokens.push(job.leaseToken);
       clock.advance(LEASE_MS + 1);
     }
@@ -398,7 +416,7 @@ describe(`${ADR_0001_CLAIM}`, () => {
     const first = await claimAt(T0, { limit: 1 });
 
     expect(ids(first)).toEqual([reclaimable.id]);
-    expect(required(first[0], 'the reclaim').attempts).toBe(2);
+    expect(required(first[0], 'the reclaim').attempts).toBe(1);
     expect((await jobRow(queuedSweep.id)).status).toBe('queued');
 
     const reclaimed: string[] = [];
@@ -492,25 +510,19 @@ describe(`${ADR_0001_DEAD_LINE}`, () => {
     expect(await deadCount('process_inbox', 'max_attempts')).toBe(before + 1);
   });
 
-  it('only a reclaimed running job at max_attempts is dead-marked; a queued job at the budget is still claimed', async () => {
+  it('a queued job at max_attempts is dead-marked without another reservation', async () => {
     const { id } = await seedJob({ kind: 'process_inbox', attempts: INBOX_MAX });
     const exhaustedBefore = await deadCount('process_inbox', 'max_attempts');
     const malformedBefore = await deadCount('process_inbox', 'malformed_payload');
 
-    const got = await claimAt(T0);
-
-    expect(ids(got)).toEqual([id]);
-    const job = required(got[0], 'the claimed job');
-    expect(job.attempts).toBe(INBOX_MAX + 1);
-    expect(job.leaseToken).toMatch(UUID_RE);
-    expect(await jobRow(id)).toMatchObject({
-      status: 'running',
-      attempts: INBOX_MAX + 1,
-      lease_token: job.leaseToken,
-      last_error: null,
+    expect(await claimAt(T0)).toEqual([]);
+    expect(await jobRow(id)).toMatchObject({ status: 'dead', attempts: INBOX_MAX });
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      reason: 'max_attempts',
     });
-    expect(errorLines(id)).toEqual([]);
-    expect(await deadCount('process_inbox', 'max_attempts')).toBe(exhaustedBefore);
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(exhaustedBefore + 1);
     expect(await deadCount('process_inbox', 'malformed_payload')).toBe(malformedBefore);
   });
 
@@ -774,56 +786,56 @@ describe(`${MALFORMED}`, () => {
   }> = [
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'no envelope',
       payload: { body },
       detail: NOT_AN_OBJECT,
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'a null envelope',
       payload: { envelope: null, body },
       detail: NOT_AN_OBJECT,
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'an array envelope',
       payload: { envelope: [], body },
       detail: NOT_AN_OBJECT,
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'a numeric runId',
       payload: { envelope: { runId: 7 }, body },
       detail: 'envelope.runId is not a string',
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'a numeric waitId',
       payload: { envelope: { waitId: 3 }, body },
       detail: 'envelope.waitId is not a string',
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'a numeric accountId',
       payload: { envelope: { accountId: 1 }, body },
       detail: 'envelope.accountId is not a string',
     },
     {
       status: 'running',
-      attempts: 2,
+      attempts: 1,
       what: 'no envelope',
       payload: { body },
       detail: NOT_AN_OBJECT,
     },
     {
       status: 'queued',
-      attempts: 1,
+      attempts: 0,
       what: 'no body',
       payload: { envelope: { note: PAYLOAD_SENTINEL } },
       detail: 'expected an object with envelope and body',
@@ -845,7 +857,7 @@ describe(`${MALFORMED}`, () => {
         status: 'running',
         lease_token: required(got[0], 'the sibling').leaseToken,
       });
-      // The lease took one attempt before the mark, and the mark keeps it.
+      // Malformed payloads are dead-lettered before activation and retain prior attempts.
       const row = await jobRow(id);
       expect(row).toMatchObject({
         status: 'dead',
@@ -878,7 +890,7 @@ describe(`${MALFORMED}`, () => {
 
     expect(await jobRow(id)).toMatchObject({
       status: 'dead',
-      attempts: 1,
+      attempts: 0,
       last_error: malformedError(id, 'envelope.accountId is not a string'),
     });
     expect(await deadCount('process_inbox', 'malformed_payload')).toBe(before + 1);
@@ -934,7 +946,7 @@ describe(`${MALFORMED}`, () => {
     const row = await jobRow(id);
     expect(row).toMatchObject({
       status: 'running',
-      attempts: 1,
+      attempts: 0,
       last_error: null,
       finished_at: null,
     });
@@ -981,7 +993,7 @@ describe(`${MALFORMED}`, () => {
 });
 
 describe(`${CARRIES}`, () => {
-  it('returns the row fields with attempts incremented, a fresh lease token and leaseUntil = now + leaseMs', async () => {
+  it('returns a reservation with unchanged attempts, a fresh lease token and leaseUntil = now + leaseMs', async () => {
     const runAt = new Date(T0.getTime() - 1_000);
     const createdAt = new Date(T0.getTime() - 2_000);
     const firstReleasedAt = new Date(T0.getTime() - 60_000);
@@ -1017,7 +1029,7 @@ describe(`${CARRIES}`, () => {
       payloadV: KIND_SPECS.execute_step.currentPayloadV,
       envelope: { runId: 'r-1', accountId: ACCT_A },
       accountId: ACCT_A,
-      attempts: 1,
+      attempts: 0,
       maxAttempts: KIND_SPECS.execute_step.maxAttempts,
       leaseToken: job.leaseToken,
       leaseUntil: new Date(T0.getTime() + LEASE_MS),
@@ -1028,7 +1040,7 @@ describe(`${CARRIES}`, () => {
     });
     expect(await jobRow(id)).toMatchObject({
       status: 'running',
-      attempts: 1,
+      attempts: 0,
       lease_token: job.leaseToken,
       lease_until: job.leaseUntil,
     });
