@@ -87,6 +87,7 @@ async function markAndSettle(
     .updateTable('jobs')
     .set({
       status: 'dead',
+      attempt_started: false,
       finished_at: p.now,
       last_error: p.lastError,
       lease_token: null,
@@ -202,6 +203,7 @@ export async function retryDead(
     .updateTable('jobs')
     .set({
       status: 'queued',
+      attempt_started: false,
       attempts: 0,
       run_at: p.now,
       first_released_at: null,
