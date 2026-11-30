@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { parseStoredDefinition } from '#automations/definition';
+import { parseDefinitionForPublish, parseStoredDefinition } from '#automations/definition';
 import { postScoped, TRIGGERS, type CommentEvent } from '#automations/triggers';
 import { upcast } from '#automations/upcast';
 import type { Clock } from '#clock/clock';
@@ -15,9 +15,10 @@ import { insertRun } from '#db/runs';
 import { enqueue } from '#jobs/enqueue';
 import { stepKey } from '#jobs/kinds';
 import type { PostCommit } from '#shared/post-commit';
+import { RestartTransaction } from '#waits/user-lock';
 import { pickWinner } from './winner.ts';
 
-// promotion mirrors the waits PromotionConfig shape without importing waits/.
+// Same shape as the waits PromotionConfig, declared here so RoutingDeps carries no waits/ type.
 export type RoutingConfig = {
   skewMs: number;
   queueCap: number;
@@ -26,14 +27,21 @@ export type RoutingConfig = {
 
 export type RoutingDeps = { db: Db; clock: Clock; log: Logger; config: RoutingConfig };
 
-// Thrown so the dispatcher releases the whole job (ADR-0003); the message never quotes the definition.
+// Thrown so the dispatcher releases the whole job (ADR-0003); carries ids and Zod paths, never the definition.
+// release() stores no message, so the dispatcher must log automationId, versionId and issuePaths on release.
 export class ReparseFailure extends Error {
   override name = 'ReparseFailure';
   readonly automationId: string;
+  readonly versionId: string;
+  readonly issuePaths: string[];
 
-  constructor(automationId: string) {
-    super(`stored definition of automation ${automationId} failed the strict re-parse`);
-    this.automationId = automationId;
+  constructor(p: { automationId: string; versionId: string; issuePaths: string[] }) {
+    super(
+      `stored definition ${p.versionId} of automation ${p.automationId} failed the strict re-parse`,
+    );
+    this.automationId = p.automationId;
+    this.versionId = p.versionId;
+    this.issuePaths = p.issuePaths;
   }
 }
 
@@ -72,17 +80,30 @@ function validate(event: InboxEventRecord): { row: CommentRow; platform: Platfor
   return { row: { ...event, accountId, senderId }, platform };
 }
 
+// Diagnostic only: the publish parser shares the schema and keeps issue paths, which never carry values.
+function issuePaths(definition: unknown): string[] {
+  const result = parseDefinitionForPublish(definition);
+  return result.ok ? [] : result.issues.map((issue) => issue.path.map(String).join('.'));
+}
+
 // Every enabled automation must parse, so a broken one fails the comment instead of being skipped.
 async function loadAutomations(tx: Tx, accountId: string) {
   const rows = await listEnabledWithDefinitions(tx, accountId);
   return rows.map((automation) => {
     const parsed = parseStoredDefinition(automation.definition);
-    if (!parsed.ok) throw new ReparseFailure(automation.id);
+    if (!parsed.ok) {
+      throw new ReparseFailure({
+        automationId: automation.id,
+        versionId: automation.currentVersionId,
+        issuePaths: issuePaths(automation.definition),
+      });
+    }
     return { ...automation, definition: upcast(parsed.definition) };
   });
 }
 
 // Writes only inside tx; the dispatcher marks the row and settles the job.
+// May throw RestartTransaction: run it under withRestart with a fresh PostCommit per attempt.
 export async function routeComment(
   tx: Tx,
   deps: RoutingDeps,
@@ -125,6 +146,17 @@ export async function routeComment(
     return 'no_match';
   }
   const { winner, losers } = picked;
+  const winnerFields = { ...logFields, automation_id: winner.id };
+
+  // FOR SHARE until commit: a concurrent disable either waits for this run or is seen here.
+  const locked = await lockAutomationForShare(tx, winner.id);
+  const disabled = locked === null || locked.disabledMode !== null;
+  // A publish committed between the match and the lock: the comment was never matched against it.
+  if (!disabled && locked.currentVersionId !== winner.currentVersionId) {
+    throw new RestartTransaction(
+      `routeComment: automation ${winner.id} moved from version ${winner.currentVersionId} to ${locked.currentVersionId} while locking`,
+    );
+  }
   if (losers.length > 0) {
     const shadowed = losers.map((l) => l.id);
     post.add(() =>
@@ -138,11 +170,7 @@ export async function routeComment(
       ),
     );
   }
-  const winnerFields = { ...logFields, automation_id: winner.id };
-
-  // FOR SHARE until commit: a concurrent disable either waits for this run or is seen here.
-  const locked = await lockAutomationForShare(tx, winner.id);
-  if (locked === null || locked.disabledMode !== null) {
+  if (disabled) {
     post.add(() => log.info(winnerFields, 'winner disabled, no run'));
     return 'disabled';
   }

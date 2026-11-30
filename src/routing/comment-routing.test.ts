@@ -34,6 +34,7 @@ import { ingest, type IngestEvent } from '#jobs/ingest';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
 import { textHash } from '#shared/text';
+import { RestartTransaction, withRestart } from '#waits/user-lock';
 import { ReparseFailure, routeComment, type RoutingDeps } from './comment-routing.ts';
 import { storeEcho } from './echoes.ts';
 
@@ -43,6 +44,8 @@ const ADR_0003_DISABLED_BEFORE =
   'ADR-0003 Confirmation: "A comment that only an automation disabled before it arrived would match is recorded `no_match`."';
 const ADR_0003_TWO_MATCH =
   'ADR-0003 Confirmation: "Two automations match "pricing": the post-scoped one runs; with equal scope the higher priority runs; the rest are recorded `shadowed`, and the runs view shows it."';
+const ADR_0003_VERSIONS =
+  'ADR-0003: "Publishing creates an immutable `automation_versions` row; `automations.current_version_id` points at it; new runs use it"';
 const ADR_0003_ONCE_KEY =
   'ADR-0003 Confirmation: "The winner is blocked by `once_key`: outcome `deduped`, no run, no fall-through to the second match."';
 const ADR_0003_REBIND =
@@ -74,6 +77,8 @@ const ECHO_RECIPIENT = '5000000000000001';
 const ECHO_TEXT = 'What is your email?';
 // echo.json's message.timestamp (1767225480000 ms).
 const ECHO_AT = new Date('2025-12-31T23:58:00.000Z');
+// Stands in for attachment content, which must never reach a log line.
+const ATTACHMENT_URL = 'https://lookaside.example/ig_messaging_cdn/asset-1';
 
 const OTHER_ACCT = '17841400000000002';
 const UNLISTED_POST = '17900000000000009';
@@ -97,6 +102,9 @@ type DefinitionFixture = 'reference-flow' | 'post-scoped';
 type Definition = Record<string, unknown> & { trigger: Record<string, unknown> };
 type CommentValue = Record<string, unknown> & { from: Record<string, unknown> };
 type CommentWebhook = { entry: { changes: { value: CommentValue }[] }[] };
+type EchoWebhook = {
+  entry: { messaging: { recipient?: unknown; message: Record<string, unknown> }[] }[];
+};
 type CommentOver = {
   id?: string;
   text?: string;
@@ -398,6 +406,45 @@ function holdTx<T>(work: (tx: Tx) => Promise<T>): Held<T> {
   return { ...started, ready: ready.promise, release: () => gate.resolve(undefined) };
 }
 
+// A fresh collector per attempt, as withRestart requires; only the committed one is flushed.
+async function routeWithRestart(event: InboxEventRecord): Promise<RoutingOutcome | null> {
+  let post = new PostCommit();
+  const outcome = await withRestart(tdb.db, (tx) => {
+    post = new PostCommit();
+    return routeComment(tx, deps, event, post);
+  });
+  post.flush();
+  return outcome;
+}
+
+// Like startTx under withRestart; every attempt's collector is kept so a test can flush them one by one.
+function startRoutingWithRestart(
+  event: InboxEventRecord,
+): Started<RoutingOutcome | null> & { posts: PostCommit[] } {
+  const pid = Promise.withResolvers<number>();
+  // The same error also rejects `done`, so an unobserved `pid` must not add an unhandled rejection.
+  void pid.promise.catch(() => undefined);
+  const posts: PostCommit[] = [];
+  let settled = false;
+  const done = withRestart(tdb.db, async (tx) => {
+    const post = new PostCommit();
+    posts.push(post);
+    // Only the first attempt's pid counts: later resolves are no-ops.
+    pid.resolve(await backendPid(tx));
+    return routeComment(tx, deps, event, post);
+  });
+  void done.then(
+    () => {
+      settled = true;
+    },
+    (err: unknown) => {
+      settled = true;
+      pid.reject(err);
+    },
+  );
+  return { pid: pid.promise, done, isSettled: () => settled, posts };
+}
+
 describe(`${ADR_0003_CONCURRENT_DISABLE}`, () => {
   let automation: AutomationRecord;
   let event: InboxEventRecord;
@@ -444,6 +491,147 @@ describe(`${ADR_0003_CONCURRENT_DISABLE}`, () => {
     }
     expect(await runs()).toEqual([]);
     expect(await stepJobs()).toEqual([]);
+  });
+});
+
+describe(`${ADR_0003_VERSIONS}`, () => {
+  let automation: AutomationRecord;
+  let event: InboxEventRecord;
+
+  beforeEach(async () => {
+    automation = await addAutomation('Pricing', definition('reference-flow'), 5);
+    event = await storeComment();
+  });
+
+  it('a publish that commits while routing waits on the automation lock restarts routing, and the retry matches the new version', async () => {
+    const v2 = randomUUID();
+    // The new version drops "pricing", so a run pinned to it would start on a trigger the comment never matched.
+    const publishing = holdTx((tx) =>
+      publishVersion(tx, {
+        automationId: automation.id,
+        accountId: ACCT,
+        versionId: v2,
+        definition: definition('reference-flow', { keywords: ['guide'] }),
+        now: clock.now(),
+      }),
+    );
+    const inFlight: Promise<unknown>[] = [publishing.done];
+    let error: unknown;
+    try {
+      await publishing.ready;
+      const routing = startTx((tx) => routeComment(tx, deps, event, new PostCommit()));
+      inFlight.push(routing.done);
+      expect(await blockersOf(routing)).toContain(await publishing.pid);
+      publishing.release();
+      await publishing.done;
+      error = await routing.done.then(
+        () => null,
+        (err: unknown) => err,
+      );
+    } finally {
+      publishing.release();
+      await Promise.allSettled(inFlight);
+    }
+
+    if (!(error instanceof RestartTransaction))
+      throw new Error(`expected RestartTransaction, got ${String(error)}`);
+    expect(error.message).toContain(automation.id);
+    expect(error.message).toContain(v2);
+    expect(await runs()).toEqual([]);
+    expect(await stepJobs()).toEqual([]);
+    expect(await routeWithRestart(event)).toBe('no_match');
+    expect(await runs()).toEqual([]);
+  });
+
+  it('routing under withRestart resolves on the second attempt and pins the run to the published version', async () => {
+    const fallback = await addAutomation('Fallback', definition('reference-flow'), 0);
+    const v2 = randomUUID();
+    const publishing = holdTx((tx) =>
+      publishVersion(tx, {
+        automationId: automation.id,
+        accountId: ACCT,
+        versionId: v2,
+        definition: definition('reference-flow', { keywords: ['pricing', 'price'] }),
+        now: clock.now(),
+      }),
+    );
+    const inFlight: Promise<unknown>[] = [publishing.done];
+    let outcome: RoutingOutcome | null | undefined;
+    let posts: PostCommit[] = [];
+    try {
+      await publishing.ready;
+      const routing = startRoutingWithRestart(event);
+      inFlight.push(routing.done);
+      posts = routing.posts;
+      expect(await blockersOf(routing)).toContain(await publishing.pid);
+      publishing.release();
+      await publishing.done;
+      outcome = await routing.done;
+    } finally {
+      publishing.release();
+      await Promise.allSettled(inFlight);
+    }
+
+    expect(outcome).toBe('started');
+    expect(posts).toHaveLength(2);
+    const [run, ...rest] = await runs();
+    expect(rest).toEqual([]);
+    const started = required(run, 'the run');
+    expect(started).toMatchObject({ automationId: automation.id, automationVersionId: v2 });
+    const jobs = await stepJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.dedupe_key).toBe(`step:${started.id}:0`);
+    // A restarted attempt must not leave a stale shadowed line behind.
+    posts[0]?.flush();
+    expect(capture.lines()).toEqual([]);
+    posts[1]?.flush();
+    expect(shadowedLine()).toMatchObject({
+      inbox_event_id: event.id,
+      winner_automation_id: automation.id,
+      shadowed_automation_ids: [fallback.id],
+    });
+    expect(shadowedLines()).toHaveLength(1);
+    expect(capture.lines().filter((l) => l['run_id'] === started.id)).toHaveLength(1);
+  });
+
+  it('a publish and a disable committed together while routing waits on the lock record `disabled` without a restart and log the losers as shadowed', async () => {
+    const fallback = await addAutomation('Fallback', definition('reference-flow'), 0);
+    // v2 still matches, so only the disable decides the outcome; a version check on a disabled winner would restart.
+    const publishingAndDisabling = holdTx(async (tx) => {
+      await publishVersion(tx, {
+        automationId: automation.id,
+        accountId: ACCT,
+        versionId: randomUUID(),
+        definition: definition('reference-flow', { keywords: ['pricing', 'price'] }),
+        now: clock.now(),
+      });
+      return disableAutomation(tx, ACCT, automation.id, 'stop_new_runs');
+    });
+    const inFlight: Promise<unknown>[] = [publishingAndDisabling.done];
+    const post = new PostCommit();
+    try {
+      await publishingAndDisabling.ready;
+      // Plain startTx has no retry, so a RestartTransaction would reject `done`.
+      const routing = startTx((tx) => routeComment(tx, deps, event, post));
+      inFlight.push(routing.done);
+      expect(await blockersOf(routing)).toContain(await publishingAndDisabling.pid);
+      publishingAndDisabling.release();
+      await publishingAndDisabling.done;
+      expect(await routing.done).toBe('disabled');
+    } finally {
+      publishingAndDisabling.release();
+      await Promise.allSettled(inFlight);
+    }
+
+    expect(await runs()).toEqual([]);
+    expect(await stepJobs()).toEqual([]);
+    post.flush();
+    expect(shadowedLines()).toHaveLength(1);
+    expect(shadowedLine()).toMatchObject({
+      inbox_event_id: event.id,
+      winner_automation_id: automation.id,
+      shadowed_automation_ids: [fallback.id],
+    });
   });
 });
 
@@ -539,6 +727,37 @@ describe(`${ADR_0003_TWO_MATCH}`, () => {
 
     expect((await runs()).map((r) => r.automationId)).toEqual([own.id]);
     expect(shadowedLines()).toEqual([]);
+  });
+
+  it('a winner disabled while routing waits on its lock records `disabled` and still logs the losing automations as shadowed', async () => {
+    const pricing = await addAutomation('Pricing', definition('reference-flow'), 5);
+    const fallback = await addAutomation('Fallback', definition('reference-flow'), 0);
+    const event = await storeComment();
+    // Disabled concurrently: an automation disabled before routing starts is never loaded at all.
+    const disabling = holdTx((tx) => disableAutomation(tx, ACCT, pricing.id, 'stop_new_runs'));
+    const inFlight: Promise<unknown>[] = [disabling.done];
+    const post = new PostCommit();
+    try {
+      await disabling.ready;
+      const routing = startTx((tx) => routeComment(tx, deps, event, post));
+      inFlight.push(routing.done);
+      expect(await blockersOf(routing)).toContain(await disabling.pid);
+      disabling.release();
+      expect(await routing.done).toBe('disabled');
+    } finally {
+      disabling.release();
+      await Promise.allSettled(inFlight);
+    }
+
+    expect(await runs()).toEqual([]);
+    expect(await stepJobs()).toEqual([]);
+    post.flush();
+    expect(shadowedLines()).toHaveLength(1);
+    expect(shadowedLine()).toMatchObject({
+      inbox_event_id: event.id,
+      winner_automation_id: pricing.id,
+      shadowed_automation_ids: [fallback.id],
+    });
   });
 });
 
@@ -668,7 +887,7 @@ describe(`${ADR_0005_INACTIVE}`, () => {
 });
 
 describe(`${DESIGN_T2_REPARSE}`, () => {
-  it('a stored definition that no longer parses throws ReparseFailure naming that automation and writes nothing', async () => {
+  it('a stored definition that no longer parses throws ReparseFailure naming that automation, its version and the failing paths, and writes nothing', async () => {
     // Would win if the broken automation were skipped instead of failing the whole comment.
     await addAutomation('Pricing', definition('reference-flow'));
     const broken = await addAutomation('Guide', definition('reference-flow'));
@@ -682,7 +901,11 @@ describe(`${DESIGN_T2_REPARSE}`, () => {
     if (!(error instanceof ReparseFailure))
       throw new Error(`expected ReparseFailure, got ${String(error)}`);
     expect(error.automationId).toBe(broken.id);
+    expect(error.versionId).toBe(broken.currentVersionId);
+    // Paths only: the unknown step type is a definition value and must not leak.
+    expect(error.issuePaths).toEqual(['steps.0.type']);
     expect(error.message).toContain(broken.id);
+    expect(error.message).toContain(broken.currentVersionId);
     expect(error.message).not.toContain('teleport_step');
     expect(observed.runIds).toEqual([]);
     expect(observed.stepJobIds).toEqual([]);
@@ -865,6 +1088,36 @@ describe(`${ADR_0005_ECHOES}`, () => {
     await inTx((tx) => storeEcho(tx, event));
   }
 
+  async function storeEchoRowLogged(event: InboxEventRecord): Promise<void> {
+    const post = new PostCommit();
+    await inTx((tx) => storeEcho(tx, event, { log: deps.log, post }));
+    post.flush();
+  }
+
+  // Replaces the whole fixture message, so a test can drop `text` without deleting a key.
+  function echoWebhook(
+    message: (fixture: Record<string, unknown>) => Record<string, unknown>,
+    withRecipient = true,
+  ): unknown {
+    const body = readJson('webhooks/echo.json') as EchoWebhook;
+    const item = required(body.entry[0]?.messaging[0], 'the fixture echo');
+    item.message = message(item.message);
+    if (!withRecipient) delete item.recipient;
+    return body;
+  }
+
+  // What the Instagram app sends for an image: an echo with attachments and no `text`.
+  function textlessEcho(): Promise<InboxEventRecord> {
+    commentTexts.add(ATTACHMENT_URL);
+    return store(
+      echoWebhook((m) => ({
+        mid: m['mid'],
+        is_echo: true,
+        attachments: [{ type: 'image', payload: { url: ATTACHMENT_URL } }],
+      })),
+    );
+  }
+
   function echoRows(): Promise<EchoRow[]> {
     return tdb.sql
       .selectFrom('outbound_echoes')
@@ -904,6 +1157,63 @@ describe(`${ADR_0005_ECHOES}`, () => {
     await storeEchoRow(event);
 
     expect(await echoRows()).toHaveLength(1);
+  });
+
+  it('an echo without `message.text` stores nothing, returns normally and logs one debug line with its ids and no content', async () => {
+    const event = await textlessEcho();
+    expect(event.eventKind).toBe('echo');
+
+    await storeEchoRowLogged(event);
+
+    expect(await echoRows()).toEqual([]);
+    const lines = capture.lines();
+    expect(lines).toHaveLength(1);
+    const line = required(lines[0], 'the debug line');
+    expect(line).toMatchObject({
+      level: pino.levels.values['debug'],
+      inbox_event_id: event.id,
+      account_id: ACCT,
+    });
+    expect('text' in line).toBe(false);
+    expect('attachments' in line).toBe(false);
+  });
+
+  it('an echo without `message.text` called without a logger returns normally and inserts no row', async () => {
+    const event = await textlessEcho();
+
+    await storeEchoRow(event);
+
+    expect(await echoRows()).toEqual([]);
+    expect(capture.lines()).toEqual([]);
+  });
+
+  it('an echo whose `message.text` is not a string throws a ZodError and stores nothing', async () => {
+    const event = await store(echoWebhook((m) => ({ ...m, text: 42 })));
+    expect(event.eventKind).toBe('echo');
+
+    await expect(storeEchoRow(event)).rejects.toBeInstanceOf(ZodError);
+
+    expect(await echoRows()).toEqual([]);
+  });
+
+  it('an echo with an empty `message.text` stores one row with the hash of the empty string', async () => {
+    const event = await store(echoWebhook((m) => ({ ...m, text: '' })));
+    expect(event.eventKind).toBe('echo');
+
+    await storeEchoRow(event);
+
+    expect(await echoRows()).toEqual([
+      expect.objectContaining({ mid: ECHO_MID, text_hash: textHash('') }),
+    ]);
+  });
+
+  it('an echo without `message.text` or `recipient` throws a ZodError and stores nothing', async () => {
+    const event = await store(echoWebhook((m) => ({ mid: m['mid'], is_echo: true }), false));
+    expect(event.eventKind).toBe('echo');
+
+    await expect(storeEchoRow(event)).rejects.toBeInstanceOf(ZodError);
+
+    expect(await echoRows()).toEqual([]);
   });
 
   it('touches no wait, contact or `unmatched` row', async () => {
