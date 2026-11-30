@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
 import pg from 'pg';
 import pino from 'pino';
@@ -13,12 +14,13 @@ import {
   pauseAppUntil,
   upsertAccountOnPublish,
 } from '#db/accounts';
-import { createDb, destroyDb, withTx, type Db, type Tx } from '#db/connection';
+import { createDb, destroyDb, sqlOf, withTx, type Db, type Tx } from '#db/connection';
 import { KIND_SPECS, type JobKind } from './kinds.ts';
 import type { ClaimedJob, QueueHealth, SubscriptionHealthEntry } from './port.ts';
 import { enqueue } from './enqueue.ts';
 import { claim } from './claim.ts';
-import { listDead, markDead } from './dead.ts';
+import { listDead, markDead, retryDead } from './dead.ts';
+import { complete } from './results.ts';
 import { purge } from './purge.ts';
 import { queueHealth, subscriptionHealth } from './health.ts';
 
@@ -46,6 +48,8 @@ const ROW_9_ZERO =
   'ADR-0008 row 9: "Queue ages (`jobs_oldest_queued_seconds`, `jobs_oldest_running_seconds`) stay ages, 0 when no row qualifies"';
 const DRAIN_GAUGE =
   'ADR-0008 metric map: "`pr_backlog_drain_seconds{account_id}` gauge (queued private-reply jobs / refill rate)"';
+const RETRY_DEAD_SAME_ROW =
+  'ADR-0001: "`retryDead` resets the same row to `queued`, `attempts = 0`, and clears `first_released_at`, `last_error` and `finished_at`, so the unique key never blocks a retry"';
 
 const T0 = new Date('2026-03-01T12:00:00.000Z');
 const SECOND_MS = 1_000;
@@ -55,6 +59,8 @@ const LEASE_MS = 30_000;
 // Long enough that the running fixture jobs still hold their lease at T0, so claim does not reclaim them.
 const RUNNING_LEASE_MS = 2 * 3_600_000;
 const PAUSE_END = new Date(T0.getTime() + 3_600_000);
+const BLOCK_DEADLINE_MS = 10_000;
+const POLL_INTERVAL_MS = 10;
 const BUCKETS = { prCapacity: 10, prRefillPerHour: 10, sendCapacity: 10, sendRefillPerSecond: 1 };
 
 const ACTIVE = 'acct-active';
@@ -196,18 +202,14 @@ async function deadJob(
   return id;
 }
 
-async function finishThroughSql(
-  id: string,
-  status: 'done' | 'dead',
-  finishedAt: Date,
-): Promise<void> {
+async function finishThroughSql(id: string, status: 'dead', finishedAt: Date): Promise<void> {
   const result = await t.sql
     .updateTable('jobs')
     .set({
       status,
       attempts: 1,
       finished_at: finishedAt,
-      last_error: status === 'dead' ? 'test failure' : null,
+      last_error: 'test failure',
     })
     .where('id', '=', id)
     .executeTakeFirst();
@@ -216,14 +218,20 @@ async function finishThroughSql(
   }
 }
 
-// No complete() exists in jobs/, so a done row is written through the test-only handle.
+// Like deadJob, the fixture claim takes the oldest due job, so call this while no other job is due at createdAt.
 async function doneJob(
   kind: JobKind,
   accountId: string | null,
   at: { createdAt: Date; finishedAt: Date },
 ): Promise<string> {
   const id = await enqueueJob(kind, accountId, { runAt: at.createdAt, createdAt: at.createdAt });
-  await finishThroughSql(id, 'done', at.finishedAt);
+  const got = await claimAt(at.createdAt, { limit: 1 });
+  const job = required(got[0], `the claim of ${kind} ${id}`);
+  if (job.id !== id) throw new Error(`fixture claim took ${job.id}, not ${id}`);
+  const result = await inTx((tx) =>
+    complete(tx, { id, leaseToken: job.leaseToken }, at.finishedAt),
+  );
+  if (result !== 'ok') throw new Error(`fixture complete lost the lease of ${id}`);
   return id;
 }
 
@@ -243,6 +251,58 @@ function healthEntries(): Promise<SubscriptionHealthEntry[]> {
 
 function purgeAt(now: Date, limit = 100): Promise<number> {
   return inTx((tx) => purge(tx, { now, limit }));
+}
+
+async function backendPid(tx: Tx): Promise<number> {
+  const { rows } = await sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(sqlOf(tx));
+  return required(rows[0], 'a backend pid row').pid;
+}
+
+type Started<T> = { pid: Promise<number>; done: Promise<T>; isSettled(): boolean };
+
+// A failure before the pid is known rejects `pid` too, so a test awaiting it fails fast instead of hanging.
+function startTx<T>(work: (tx: Tx) => Promise<T>): Started<T> {
+  const pid = Promise.withResolvers<number>();
+  // The same error also rejects `done`, so an unobserved `pid` must not add an unhandled rejection.
+  void pid.promise.catch(() => undefined);
+  let settled = false;
+  const done = withTx(t.db, async (tx) => {
+    pid.resolve(await backendPid(tx));
+    return work(tx);
+  });
+  void done.then(
+    () => {
+      settled = true;
+    },
+    (err: unknown) => {
+      settled = true;
+      pid.reject(err);
+    },
+  );
+  return { pid: pid.promise, done, isSettled: () => settled };
+}
+
+// Reports whether the transaction is waiting on a lock or finished without waiting.
+async function blockedOrSettled(started: Started<unknown>): Promise<'blocked' | 'settled'> {
+  const pid = await started.pid;
+  const signal = AbortSignal.timeout(BLOCK_DEADLINE_MS);
+  for (;;) {
+    if (started.isSettled()) {
+      // Surfaces the tx's real error before reporting it settled.
+      await started.done;
+      return 'settled';
+    }
+    const { rows } = await sql<{
+      pids: number[];
+    }>`SELECT pg_blocking_pids(${pid}) AS pids`.execute(t.sql);
+    if ((rows[0]?.pids ?? []).length > 0) return 'blocked';
+    if (signal.aborted) {
+      throw new Error(
+        `backend ${String(pid)} neither blocked nor settled within ${String(BLOCK_DEADLINE_MS)} ms`,
+      );
+    }
+    await delay(POLL_INTERVAL_MS);
+  }
 }
 
 describe(`${ROW_13_PURGE}`, () => {
@@ -395,6 +455,60 @@ describe(`${PURGE_LIMIT}`, () => {
 
   it('rejects an invalid now with a RangeError', async () => {
     await expect(purgeAt(new Date('not a date'))).rejects.toThrow(RangeError);
+  });
+});
+
+describe(`${RETRY_DEAD_SAME_ROW}`, () => {
+  it('a purge running while retryDead revives an old dead subscription_check leaves the revived row queued and still deletes the other eligible rows', async () => {
+    const revived = await deadJob('subscription_check', ACTIVE, ago(10 * 86_400));
+    await deadJob('subscription_check', PAUSED, ago(9 * 86_400));
+    await doneJob('process_inbox', null, {
+      createdAt: ago(11 * 86_400),
+      finishedAt: ago(10 * 86_400),
+    });
+    // Never purgeable, so it pins that the purge still tells eligible rows from the rest.
+    const keptInbox = await deadJob('process_inbox', ACTIVE, ago(10 * 86_400));
+
+    const retried = Promise.withResolvers<Awaited<ReturnType<typeof retryDead>>>();
+    const gate = Promise.withResolvers<undefined>();
+    const a = startTx(async (tx) => {
+      const outcome = await retryDead(tx, { id: revived, accountId: null, now: T0 });
+      retried.resolve(outcome);
+      await gate.promise;
+      return outcome;
+    });
+    // A failure in A before its retry must fail the test instead of leaving `retried` pending.
+    void a.done.catch((err: unknown) => {
+      retried.reject(err);
+    });
+    let b: Started<number> | undefined;
+    try {
+      expect(await retried.promise).toBe('retried');
+      b = startTx((tx) => purge(tx, { now: T0, limit: 100 }));
+      // Observed before polling, so a B failure surfaces through blockedOrSettled, not as an unhandled rejection.
+      void b.done.catch(() => undefined);
+
+      const observed = await blockedOrSettled(b);
+      gate.resolve(undefined);
+      await expect(a.done).resolves.toBe('retried');
+      const deleted = await b.done;
+
+      const row = await t.sql
+        .selectFrom('jobs')
+        .selectAll()
+        .where('id', '=', revived)
+        .executeTakeFirst();
+      expect(row).toMatchObject({ status: 'queued', attempts: 0, finished_at: null, run_at: T0 });
+      expect(deleted).toBe(2);
+      expect(observed).toBe('settled');
+      expect(await jobIds()).toEqual(sorted([revived, keptInbox]));
+
+      expect(await purgeAt(T0)).toBe(0);
+      expect(await jobIds()).toEqual(sorted([revived, keptInbox]));
+    } finally {
+      gate.resolve(undefined);
+      await Promise.allSettled([a.done, b?.done]);
+    }
   });
 });
 
