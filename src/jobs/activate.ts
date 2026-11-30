@@ -6,7 +6,12 @@ export type ActivationResult =
   { status: 'activated'; attempts: number } | { status: 'lease_lost' } | { status: 'exhausted' };
 
 // The caller must wait for the transaction to commit before invoking the handler.
-export async function activate(tx: Tx, lease: JobLease, clock: Clock): Promise<ActivationResult> {
+export async function activate(
+  tx: Tx,
+  lease: JobLease,
+  clock: Clock,
+  signal: AbortSignal,
+): Promise<ActivationResult> {
   if (typeof lease.id !== 'string' || lease.id.length === 0) {
     throw new TypeError('activate: job id must be a nonempty string');
   }
@@ -23,7 +28,7 @@ export async function activate(tx: Tx, lease: JobLease, clock: Clock): Promise<A
     .where('attempt_started', '=', false)
     .forUpdate()
     .executeTakeFirst();
-  if (row === undefined) return { status: 'lease_lost' };
+  if (row === undefined || signal.aborted) return { status: 'lease_lost' };
   // Reading time only after the lock prevents a blocked activation using stale time.
   const now = clock.now();
   if (!(now instanceof Date) || Number.isNaN(now.getTime())) {
@@ -33,6 +38,7 @@ export async function activate(tx: Tx, lease: JobLease, clock: Clock): Promise<A
     return { status: 'lease_lost' };
   }
   if (row.attempts >= row.max_attempts) return { status: 'exhausted' };
+  if (signal.aborted) return { status: 'lease_lost' };
   const attempts = row.attempts + 1;
   await db
     .updateTable('jobs')

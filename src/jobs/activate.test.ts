@@ -70,7 +70,7 @@ async function row(id: string) {
 }
 
 async function run(lease: { id: string; leaseToken: string }) {
-  return withTx(tdb.db, (tx) => activate(tx, lease, clock));
+  return withTx(tdb.db, (tx) => activate(tx, lease, clock, new AbortController().signal));
 }
 
 describe('fenced job activation', () => {
@@ -118,7 +118,10 @@ describe('fenced job activation', () => {
     const lease = await seed();
     await expect(
       withTx(tdb.db, async (tx) => {
-        expect(await activate(tx, lease, clock)).toEqual({ status: 'activated', attempts: 1 });
+        expect(await activate(tx, lease, clock, new AbortController().signal)).toEqual({
+          status: 'activated',
+          attempts: 1,
+        });
         throw new Error('rollback');
       }),
     ).rejects.toThrow('rollback');
@@ -126,44 +129,51 @@ describe('fenced job activation', () => {
     expect(await run(lease)).toEqual({ status: 'activated', attempts: 1 });
   });
 
-  it('checks expiry after waiting for the row lock', async () => {
-    const lease = await seed();
-    const locked = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const holder = withTx(tdb.db, async (tx) => {
-      await sqlOf(tx)
-        .selectFrom('jobs')
-        .select('id')
-        .where('id', '=', lease.id)
-        .forUpdate()
-        .executeTakeFirstOrThrow();
-      locked.resolve();
-      await release.promise;
-    });
-    await locked.promise;
-    const pid = Promise.withResolvers<number>();
-    const activation = withTx(tdb.db, async (tx) => {
-      const result = await sql<{ pid: number }>`select pg_backend_pid() as pid`.execute(sqlOf(tx));
-      pid.resolve(result.rows[0]!.pid);
-      return activate(tx, lease, clock);
-    });
-    try {
-      const backend = await pid.promise;
-      const timeout = AbortSignal.timeout(5000);
-      for (;;) {
-        const result = await sql<{
-          pids: number[];
-        }>`select pg_blocking_pids(${backend}) as pids`.execute(tdb.sql);
-        if ((result.rows[0]?.pids.length ?? 0) > 0) break;
-        if (timeout.aborted) throw new Error('activation did not wait for the row lock');
-        await delay(10);
+  it.each(['expiry', 'abort'] as const)(
+    'checks %s after waiting for the row lock',
+    async (mode) => {
+      const controller = new AbortController();
+      const lease = await seed();
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const holder = withTx(tdb.db, async (tx) => {
+        await sqlOf(tx)
+          .selectFrom('jobs')
+          .select('id')
+          .where('id', '=', lease.id)
+          .forUpdate()
+          .executeTakeFirstOrThrow();
+        locked.resolve();
+        await release.promise;
+      });
+      await locked.promise;
+      const pid = Promise.withResolvers<number>();
+      const activation = withTx(tdb.db, async (tx) => {
+        const result = await sql<{ pid: number }>`select pg_backend_pid() as pid`.execute(
+          sqlOf(tx),
+        );
+        pid.resolve(result.rows[0]!.pid);
+        return activate(tx, lease, clock, controller.signal);
+      });
+      try {
+        const backend = await pid.promise;
+        const timeout = AbortSignal.timeout(5000);
+        for (;;) {
+          const result = await sql<{
+            pids: number[];
+          }>`select pg_blocking_pids(${backend}) as pids`.execute(tdb.sql);
+          if ((result.rows[0]?.pids.length ?? 0) > 0) break;
+          if (timeout.aborted) throw new Error('activation did not wait for the row lock');
+          await delay(10);
+        }
+        if (mode === 'expiry') clock.set(LATER);
+        else controller.abort();
+      } finally {
+        release.resolve();
+        await holder;
       }
-      clock.set(LATER);
-    } finally {
-      release.resolve();
-      await holder;
-    }
-    expect(await activation).toEqual({ status: 'lease_lost' });
-    expect(await row(lease.id)).toEqual({ attempts: 0, attempt_started: false });
-  });
+      expect(await activation).toEqual({ status: 'lease_lost' });
+      expect(await row(lease.id)).toEqual({ attempts: 0, attempt_started: false });
+    },
+  );
 });

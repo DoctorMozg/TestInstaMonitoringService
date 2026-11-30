@@ -6,6 +6,7 @@ import { runWithLogContext, type LogFields } from '#shared/log-context';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
 import { claim } from './claim.ts';
+import { activate } from './activate.ts';
 import type { DeadReason } from './dead.ts';
 import { heartbeat } from './heartbeat.ts';
 import { KIND_SPECS, type JobKind } from './kinds.ts';
@@ -246,6 +247,7 @@ export function createRunner(deps: RunnerDeps): Runner {
   ): Promise<boolean> {
     const lease: JobLease = { id: job.id, leaseToken: job.leaseToken };
     const controller = new AbortController();
+    const beatController = new AbortController();
     let beatTimer: NodeJS.Timeout | undefined;
     let deadlineTimer: NodeJS.Timeout | undefined;
     let beating = true;
@@ -255,6 +257,7 @@ export function createRunner(deps: RunnerDeps): Runner {
 
     const stopBeats = (): void => {
       beating = false;
+      beatController.abort();
       clearTimeout(beatTimer);
       clearTimeout(deadlineTimer);
     };
@@ -300,10 +303,9 @@ export function createRunner(deps: RunnerDeps): Runner {
           db,
           async (tx) => {
             if (!beating) return false;
-            const now = clock.now();
             if (renewedAt.elapsedMs() >= renewDeadlineMs) expire();
             if (!beating) return false;
-            return heartbeat(tx, lease, { now, leaseMs });
+            return heartbeat(tx, lease, { clock, leaseMs, signal: beatController.signal });
           },
           {
             statementTimeoutMs: retryMs,
@@ -342,7 +344,6 @@ export function createRunner(deps: RunnerDeps): Runner {
       );
     };
     armDeadline();
-    if (beating) scheduleBeat(heartbeatMs);
     const wallCapTimer = setTimeout(() => {
       log.warn({ ...jobLogFields(job), wall_cap_ms: wallCapMs }, 'job hit its wall-time cap');
       abort('wall-time cap');
@@ -351,9 +352,38 @@ export function createRunner(deps: RunnerDeps): Runner {
     try {
       return await runWithLogContext(contextFields(job), async () => {
         if (beating && renewedAt.elapsedMs() >= renewDeadlineMs) expire();
-        if (!beating) return false;
+        if (!beating || stopping.signal.aborted) return false;
+        let activation;
         try {
-          await handler({ job, body, signal: controller.signal, clock, log });
+          activation = await withTx(
+            db,
+            (tx) =>
+              activate(tx, lease, clock, AbortSignal.any([controller.signal, stopping.signal])),
+            { statementTimeoutMs: retryMs },
+          );
+        } catch (err) {
+          log.error(
+            { ...jobLogFields(job), err_name: errorName(err) },
+            'activation failed; job left for reclaim',
+          );
+          return false;
+        }
+        if (activation.status === 'lease_lost') {
+          log.warn(jobLogFields(job), 'activation lost the lease');
+          return false;
+        }
+        if (activation.status === 'exhausted') {
+          await settleWith(job, 'fail', (tx, l, post) =>
+            fail(tx, l, { message: 'attempt budget exhausted' }, { now: clock.now(), post }),
+          );
+          return false;
+        }
+        if (beating && renewedAt.elapsedMs() >= renewDeadlineMs) expire();
+        if (!beating || stopping.signal.aborted) return false;
+        scheduleBeat(Math.max(0, heartbeatMs - renewedAt.elapsedMs()));
+        const activeJob = { ...job, attempts: activation.attempts };
+        try {
+          await handler({ job: activeJob, body, signal: controller.signal, clock, log });
         } catch (err) {
           log.error({ ...jobLogFields(job), err_name: errorName(err) }, 'job handler threw');
           const message = failureMessage(err);

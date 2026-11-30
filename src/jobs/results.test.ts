@@ -18,6 +18,7 @@ import type {
 import { enqueue } from './enqueue.ts';
 import { listDead, registerOnDead } from './dead.ts';
 import { claim } from './claim.ts';
+import { activate } from './activate.ts';
 import { complete, fail, release, reschedule } from './results.ts';
 import { heartbeat } from './heartbeat.ts';
 
@@ -157,12 +158,21 @@ function claimBatch(limit: number): Promise<ClaimedJob[]> {
   return claim(tdb.db, { now: clock.now(), limit, leaseMs: LEASE_MS, log: silentLog });
 }
 
-async function claimJob(id: string): Promise<ClaimedJob> {
-  const got = await claimBatch(10);
-  return required(
-    got.find((j) => j.id === id),
-    `a claim of ${id}`,
+async function activateReservation(job: ClaimedJob): Promise<ClaimedJob> {
+  const result = await inTx((tx) =>
+    activate(tx, { id: job.id, leaseToken: job.leaseToken }, clock, new AbortController().signal),
   );
+  if (result.status !== 'activated') throw new Error(`activation failed: ${result.status}`);
+  return { ...job, attempts: result.attempts };
+}
+
+async function claimAndActivateJob(id: string): Promise<ClaimedJob> {
+  const got = await claimBatch(10);
+  const reservation = required(
+    got.find((j) => j.id === id),
+    `a reservation of ${id}`,
+  );
+  return activateReservation(reservation);
 }
 
 function leaseOf(job: ClaimedJob): JobLease {
@@ -197,17 +207,17 @@ async function staleAndCurrent(
   kind: TestKind,
 ): Promise<{ id: string; stale: JobLease; current: JobLease }> {
   const id = await enqueueJob(kind);
-  const first = await claimJob(id);
+  const first = await claimAndActivateJob(id);
   clock.advance(LEASE_MS + 1);
-  const second = await claimJob(id);
+  const second = await claimAndActivateJob(id);
   return { id, stale: leaseOf(first), current: leaseOf(second) };
 }
 
 describe(`${ADR_0001_ATTEMPTS}`, () => {
-  it('reschedule gives back the attempt taken at claim and moves run_at', async () => {
+  it('reschedule gives back the attempt taken at activation and moves run_at', async () => {
     const id = await enqueueJob('process_inbox');
     await setAttempts(id, 2);
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(job.attempts).toBe(3);
     const runAt = at(clock.now(), 10 * MINUTE_MS);
 
@@ -234,7 +244,11 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
       await setAttempts(id, attempts - 1);
       ids.push(id);
     }
-    const jobs = await claimBatch(count);
+    const reservations = await claimBatch(count);
+    expect(reservations.map((j) => j.attempts)).toEqual(
+      Array.from({ length: count }, () => attempts - 1),
+    );
+    const jobs = await Promise.all(reservations.map(activateReservation));
     expect(jobs.map((j) => j.attempts)).toEqual(Array.from({ length: count }, () => attempts));
     clock.advance(1_000);
     const failedAt = clock.now();
@@ -269,7 +283,7 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
 
   it('fail with an explicit runAt requeues at exactly that time', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     const runAt = at(clock.now(), 42 * MINUTE_MS);
 
     const out = await committed(failNow(leaseOf(job), 'Error: ambiguous send', runAt));
@@ -283,7 +297,7 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     const max = KIND_SPECS.subscription_check.maxAttempts;
     const id = await enqueueJob('subscription_check', { runId: 'r-1' });
     await setAttempts(id, max - 1);
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(job.attempts).toBe(max);
     const before = await deadCount('subscription_check', 'max_attempts');
     const failedAt = clock.now();
@@ -318,7 +332,7 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     expect(await deadCount('subscription_check', 'max_attempts')).toBe(before + 1);
   });
 
-  // An explicit runAt (ambiguous sends) must not buy a job an attempt past its budget.
+  // Simulate a previously activated row whose persisted attempt count reached or exceeded its budget.
   it.each([
     { what: 'at max_attempts', priorAttempts: 1 },
     { what: 'past max_attempts', priorAttempts: 0 },
@@ -327,9 +341,12 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     async ({ priorAttempts }) => {
       const max = KIND_SPECS.subscription_check.maxAttempts;
       const id = await enqueueJob('subscription_check');
-      await setAttempts(id, max - priorAttempts);
-      const job = await claimJob(id);
-      expect(job.attempts).toBe(max + 1 - priorAttempts);
+      await setAttempts(id, max - 1);
+      const activated = await claimAndActivateJob(id);
+      const attempts = max + 1 - priorAttempts;
+      await setAttempts(id, attempts);
+      const job = { ...activated, attempts };
+      expect(job.attempts).toBe(attempts);
       const before = await deadCount('subscription_check', 'max_attempts');
       const failedAt = clock.now();
       const runAt = at(failedAt, 42 * MINUTE_MS);
@@ -358,11 +375,13 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     },
   );
 
-  it('a job claimed past its budget (attempts above max_attempts) also goes dead on fail', async () => {
+  it('an active job whose attempts exceed its budget also goes dead on fail', async () => {
     const max = KIND_SPECS.process_inbox.maxAttempts;
     const id = await enqueueJob('process_inbox');
-    await setAttempts(id, max);
-    const job = await claimJob(id);
+    await setAttempts(id, max - 1);
+    const activated = await claimAndActivateJob(id);
+    await setAttempts(id, max + 1);
+    const job = { ...activated, attempts: max + 1 };
     expect(job.attempts).toBe(max + 1);
 
     const out = await committed(failNow(leaseOf(job), 'Error: over budget'));
@@ -380,7 +399,7 @@ describe(`${ADR_0008_ROW_10}`, () => {
     const statuses: string[] = [];
 
     for (const attempts of [1, 2, 3]) {
-      const job = await claimJob(id);
+      const job = await claimAndActivateJob(id);
       expect(job.attempts).toBe(attempts);
       outcomes.push(await committed(failNow(leaseOf(job), `Error: attempt ${String(attempts)}`)));
       statuses.push((await jobRow(id)).status);
@@ -439,9 +458,9 @@ describe(`${ADR_0001_FENCING}`, () => {
     const id = await enqueueJob('subscription_check');
     // Two below the budget, so the reclaim brings attempts to max without claim killing it.
     await setAttempts(id, max - 2);
-    const first = await claimJob(id);
+    const first = await claimAndActivateJob(id);
     clock.advance(LEASE_MS + 1);
-    const second = await claimJob(id);
+    const second = await claimAndActivateJob(id);
     expect(second.attempts).toBe(max);
     const before = await deadCount('subscription_check', 'max_attempts');
 
@@ -484,7 +503,7 @@ describe(`${ADR_0001_FENCING}`, () => {
     async ({ status, priorAttempts, finish }) => {
       const id = await enqueueJob('process_inbox');
       await setAttempts(id, priorAttempts);
-      const lease = leaseOf(await claimJob(id));
+      const lease = leaseOf(await claimAndActivateJob(id));
       await finish(lease);
       // Puts the job's own token back on the finished row, so only the status fence can stop a write.
       await tdb.sql
@@ -501,14 +520,14 @@ describe(`${ADR_0001_FENCING}`, () => {
         expect({ op, ...out }).toStrictEqual({ op, result: 'lease_lost' });
         expect(await jobRow(id)).toStrictEqual(before);
       }
-      expect(await heartbeat(tdb.db, lease, { now: clock.now(), leaseMs: LEASE_MS })).toBe(false);
+      expect(await inTx((tx) => heartbeat(tx, lease, { clock, leaseMs: LEASE_MS }))).toBe(false);
       expect(await jobRow(id)).toStrictEqual(before);
     },
   );
 
   it('once complete clears the token, a second complete with it returns lease_lost', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(await committed((tx) => complete(tx, leaseOf(job), clock.now()))).toBe('ok');
     const done = await jobRow(id);
     clock.advance(MINUTE_MS);
@@ -521,11 +540,11 @@ describe(`${ADR_0001_FENCING}`, () => {
 describe(`${ADR_0001_HEARTBEAT}`, () => {
   it('a heartbeat with the current token moves lease_until to now + leaseMs and returns true', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     clock.advance(20_000);
     const beatAt = clock.now();
 
-    const ok = await heartbeat(tdb.db, leaseOf(job), { now: beatAt, leaseMs: 90_000 });
+    const ok = await inTx((tx) => heartbeat(tx, leaseOf(job), { clock, leaseMs: 90_000 }));
 
     expect(ok).toBe(true);
     expect(await jobRow(id)).toMatchObject({
@@ -538,16 +557,17 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
 
   it('a heartbeat with an earlier now leaves lease_until unchanged and returns true', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     clock.advance(20_000);
-    expect(await heartbeat(tdb.db, leaseOf(job), { now: clock.now(), leaseMs: LEASE_MS })).toBe(
+    expect(await inTx((tx) => heartbeat(tx, leaseOf(job), { clock, leaseMs: LEASE_MS }))).toBe(
       true,
     );
     const after = await jobRow(id);
     expect(after.lease_until).toEqual(at(T0, 20_000 + LEASE_MS));
 
     // Overlapping beats can commit out of order; an older one must not shorten the lease.
-    expect(await heartbeat(tdb.db, leaseOf(job), { now: at(T0, 10_000), leaseMs: LEASE_MS })).toBe(
+    clock.set(at(T0, 10_000));
+    expect(await inTx((tx) => heartbeat(tx, leaseOf(job), { clock, leaseMs: LEASE_MS }))).toBe(
       true,
     );
     expect(await jobRow(id)).toStrictEqual(after);
@@ -557,7 +577,7 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
     const { id, stale } = await staleAndCurrent('process_inbox');
     const before = await jobRow(id);
 
-    const ok = await heartbeat(tdb.db, stale, { now: clock.now(), leaseMs: LEASE_MS });
+    const ok = await inTx((tx) => heartbeat(tx, stale, { clock, leaseMs: LEASE_MS }));
 
     expect(ok).toBe(false);
     expect(await jobRow(id)).toStrictEqual(before);
@@ -565,11 +585,11 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
 
   it('a heartbeat after the job completed returns false', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     await committed((tx) => complete(tx, leaseOf(job), clock.now()));
     const done = await jobRow(id);
 
-    const ok = await heartbeat(tdb.db, leaseOf(job), { now: clock.now(), leaseMs: LEASE_MS });
+    const ok = await inTx((tx) => heartbeat(tx, leaseOf(job), { clock, leaseMs: LEASE_MS }));
 
     expect(ok).toBe(false);
     expect(await jobRow(id)).toStrictEqual(done);
@@ -586,12 +606,12 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
     'rejects $what with a RangeError and leaves lease_until alone',
     async ({ now, leaseMs }) => {
       const id = await enqueueJob('process_inbox');
-      const job = await claimJob(id);
+      const job = await claimAndActivateJob(id);
       const before = await jobRow(id);
 
       // The wrapper turns a synchronous throw into a rejection, so either validation style passes.
       await expect(
-        (async () => heartbeat(tdb.db, leaseOf(job), { now, leaseMs }))(),
+        inTx((tx) => heartbeat(tx, leaseOf(job), { clock: { now: () => now }, leaseMs })),
       ).rejects.toThrow(RangeError);
       expect(await jobRow(id)).toStrictEqual(before);
     },
@@ -601,7 +621,7 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
 describe(`${ADR_0001_UNKNOWN}`, () => {
   it('the first release sets first_released_at, gives the attempt back and reschedules now + 5 min', async () => {
     const id = await enqueueJob('process_inbox');
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(job.attempts).toBe(1);
 
     const out = await committed(releaseNow(leaseOf(job)));
@@ -621,11 +641,11 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
 
   it('a second release keeps first_released_at and reschedules from the new now', async () => {
     const id = await enqueueJob('process_inbox');
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.advance(RELEASE_DELAY_MS);
     const secondAt = clock.now();
 
-    const out = await committed(releaseNow(leaseOf(await claimJob(id))));
+    const out = await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
 
     expect(out.dead).toBeUndefined();
     expect(await jobRow(id)).toMatchObject({
@@ -638,10 +658,10 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
 
   it('first_released_at exactly 24 h old is released again, not dead', async () => {
     const id = await enqueueJob('process_inbox');
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.set(at(T0, DAY_MS));
 
-    const out = await committed(releaseNow(leaseOf(await claimJob(id))));
+    const out = await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
 
     expect(out.result).toBe('ok');
     expect(out.dead).toBeUndefined();
@@ -654,10 +674,10 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
 
   it('first_released_at older than 24 h goes dead with unknown_payload_v and shows in listDead', async () => {
     const id = await enqueueJob('process_inbox');
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.set(at(T0, DAY_MS + 1));
     const deadAt = clock.now();
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     const before = await deadCount('process_inbox', UNKNOWN_PAYLOAD_V);
 
     const out = await committed(releaseNow(leaseOf(job)));
@@ -686,9 +706,9 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
 
   it('complete clears first_released_at and finishes the job', async () => {
     const id = await enqueueJob('process_inbox');
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.advance(RELEASE_DELAY_MS);
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(job.firstReleasedAt).toEqual(T0);
     const doneAt = clock.now();
 
@@ -710,7 +730,7 @@ describe(`${ADR_0008_POST_COMMIT}`, () => {
     const max = KIND_SPECS.subscription_check.maxAttempts;
     const id = await enqueueJob('subscription_check');
     await setAttempts(id, max - 1);
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     const before = await deadCount('subscription_check', 'max_attempts');
 
     const undone = await rolledBack(failNow(leaseOf(job), 'Error: rolled back'));
@@ -739,9 +759,9 @@ describe(`${ADR_0008_POST_COMMIT}`, () => {
 
   it('release past 24 h in a transaction the caller rolls back counts nothing; the committed retry counts once', async () => {
     const id = await enqueueJob('process_inbox');
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.set(at(T0, DAY_MS + MINUTE_MS));
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     const before = await deadCount('process_inbox', UNKNOWN_PAYLOAD_V);
 
     const undone = await rolledBack(releaseNow(leaseOf(job)));
@@ -766,7 +786,7 @@ describe(`${ADR_0001_SEND_DEAD}`, () => {
     const max = KIND_SPECS.send_retry_prompt.maxAttempts;
     const id = await enqueueJob('send_retry_prompt', { waitId: 'w-1' });
     await setAttempts(id, max - 1);
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     expect(job.attempts).toBe(max);
     const before = await deadCount('send_retry_prompt', 'max_attempts');
 
@@ -794,9 +814,9 @@ describe(`${ADR_0001_SEND_DEAD}`, () => {
 
   it('release past 24 h for a send kind with no hook rejects the same way and the job stays running', async () => {
     const id = await enqueueJob('send_retry_prompt', { waitId: 'w-1' });
-    await committed(releaseNow(leaseOf(await claimJob(id))));
+    await committed(releaseNow(leaseOf(await claimAndActivateJob(id))));
     clock.set(at(T0, DAY_MS + MINUTE_MS));
-    const job = await claimJob(id);
+    const job = await claimAndActivateJob(id);
     const before = await deadCount('send_retry_prompt', UNKNOWN_PAYLOAD_V);
 
     await committed(async (tx, post) => {
@@ -838,7 +858,7 @@ describe(`${ADR_0001_TIME}`, () => {
     'rejects $op with a RangeError and leaves the job running',
     async ({ run }) => {
       const id = await enqueueJob('process_inbox');
-      const job = await claimJob(id);
+      const job = await claimAndActivateJob(id);
       const before = await jobRow(id);
 
       await expect(committed((tx, post) => run(tx, leaseOf(job), post))).rejects.toThrow(

@@ -478,6 +478,30 @@ function holdFirstClaimCommit(): {
   };
 }
 
+function holdActivationCommit(): { db: Db; waiting: Promise<void>; resume: () => void } {
+  const hold = gate();
+  const reached = Promise.withResolvers<void>();
+  const pool = new pg.Pool({ connectionString: tdb.url });
+  pool.on('connect', (client) => {
+    let activating = false;
+    const query = client.query.bind(client) as unknown as (
+      text: unknown,
+      values?: unknown,
+    ) => Promise<unknown>;
+    client.query = ((text: unknown, values?: unknown): Promise<unknown> => {
+      if (typeof text === 'string' && /^update "jobs" set "attempt_started"/i.test(text))
+        activating = true;
+      if (text === 'commit' && activating) {
+        activating = false;
+        reached.resolve();
+        return hold.opened.then(() => query(text, values));
+      }
+      return query(text, values);
+    }) as unknown as typeof client.query;
+  });
+  return { db: createDb(pool), waiting: reached.promise, resume: hold.open };
+}
+
 // Stops the loop before its pool goes away, so a failed wait is not buried under claim errors.
 async function drainThenDestroy(runner: Runner, db: Db): Promise<void> {
   await runner.drain(5_000, 1_000);
@@ -502,8 +526,8 @@ type HeartbeatFaultDb = {
   releaseHangs: () => void;
 };
 
-// Kysely's text for the heartbeat UPDATE; every other jobs UPDATE sets "status" first.
-const HEARTBEAT_SQL = /^update "jobs" set "lease_until" = greatest\("lease_until", \$1\) where/i;
+// Heartbeats lock the current lease before sampling the clock or updating it.
+const HEARTBEAT_SQL = /^select "lease_until" from "jobs" where .* for update/i;
 
 class HeartbeatOutageError extends Error {
   constructor() {
@@ -597,7 +621,7 @@ function messages(lines: readonly Line[], msg: string): Line[] {
   return lines.filter((l) => l['msg'] === msg);
 }
 
-// Each sample counts heartbeat UPDATEs waiting on a lock; a statement is one pid and query_start,
+// Each sample counts heartbeat queries waiting on a lock; a statement is one pid and query_start,
 // and its wait is measured on the test's stopwatch because SQL clock reads are banned.
 function lockedHeartbeatSampler(): { sample: () => Promise<number>; longestWaitMs: () => number } {
   const sw = startStopwatch();
@@ -746,6 +770,7 @@ describe(`${ADR_0001_LEASE}`, () => {
     let blockedCount = 0;
     let updates = 0;
     let commits = 0;
+    let activationSetupSeen = false;
     const pool = new pg.Pool({ connectionString: tdb.url });
     pool.on('connect', (client) => {
       const query = client.query.bind(client) as unknown as (
@@ -754,6 +779,10 @@ describe(`${ADR_0001_LEASE}`, () => {
       ) => Promise<unknown>;
       client.query = ((text: unknown, values?: unknown): Promise<unknown> => {
         if (typeof text === 'string' && text.startsWith('SET LOCAL statement_timeout')) {
+          if (!activationSetupSeen) {
+            activationSetupSeen = true;
+            return query(text, values);
+          }
           blockedCount += 1;
           return blocked.opened.then(() => query(text, values));
         }
@@ -882,8 +911,8 @@ describe(`${ADR_0005_STALL}`, () => {
       try {
         const run = track(runner.runOnce());
         await until(() => signal !== undefined, 'the handler to start');
-        // Any renewal from here on would move lease_until off its claimed value.
-        clock.advance(MINUTE_MS);
+        // A successful renewal changes lease_until without first expiring the lease.
+        clock.advance(500);
         await until(
           () => abortedAtMs !== undefined,
           'the renewal deadline to abort the job',
@@ -949,7 +978,7 @@ describe(`${ADR_0005_STALL}`, () => {
       try {
         const run = track(runner.runOnce());
         await until(() => signal !== undefined, 'the handler to start');
-        clock.advance(30_000);
+        clock.advance(500);
         const expected = at(clock.now(), FAULT_LEASE_MS).getTime();
         await until(
           async () => (await jobRow(id)).lease_until?.getTime() === expected,
@@ -1495,6 +1524,35 @@ describe(`${ADR_0001_CLAIM_SECONDS}`, () => {
 });
 
 describe(`${DESIGN_DRAIN}`, () => {
+  it('does not invoke a handler when activation commits after drain', async () => {
+    const id = await enqueueJob('process_inbox');
+    const blocked = holdActivationCommit();
+    let calls = 0;
+    const runner = runnerWith(
+      {
+        process_inbox: async () => {
+          calls += 1;
+        },
+      },
+      { db: blocked.db },
+    );
+    try {
+      const run = track(runner.runOnce());
+      await blocked.waiting;
+      await runner.drain(200, 100);
+      blocked.resume();
+      expect(await run).toBe(0);
+      expect(calls).toBe(0);
+      expect(await jobRow(id)).toMatchObject({
+        status: 'running',
+        attempts: 1,
+        attempt_started: true,
+      });
+    } finally {
+      blocked.resume();
+      await drainThenDestroy(runner, blocked.db);
+    }
+  });
   it.each([
     { mode: 'runOnce', afterDeadline: false },
     { mode: 'runOnce', afterDeadline: true },
@@ -1959,7 +2017,7 @@ describe(`${ADR_0001_DEAD_LINE}`, () => {
 
     expect(ran).toEqual([validId]);
     expect((await jobRow(validId)).status).toBe('done');
-    expect(await jobRow(malformedId)).toMatchObject({ status: 'dead', attempts: 1 });
+    expect(await jobRow(malformedId)).toMatchObject({ status: 'dead', attempts: 0 });
     expect(await deadCount('process_inbox', 'malformed_payload')).toBe(before + 1);
     expectOneDeadLine(malformedId, {
       job_kind: 'process_inbox',
