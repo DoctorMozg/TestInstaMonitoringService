@@ -143,6 +143,7 @@ export function createRunner(deps: RunnerDeps): Runner {
   const stopping = new AbortController();
   let loop: Promise<void> | undefined;
   let wakeLoop: (() => void) | undefined;
+  let reservedSlots = 0;
   // Keep timed-out transactions bounded even if pool checkout or COMMIT never returns.
   let pendingHeartbeats = 0;
 
@@ -383,6 +384,27 @@ export function createRunner(deps: RunnerDeps): Runner {
     return tracked;
   }
 
+  async function claimAndDispatch(): Promise<Array<{ job: ClaimedJob; work: Promise<boolean> }>> {
+    if (stopping.signal.aborted) return [];
+    const free = concurrency - inFlight.size - reservedSlots;
+    if (free <= 0) return [];
+    // Reserve until every returned job is tracked, including the continuation after claim commits.
+    reservedSlots += free;
+    try {
+      const { jobs, claimedAt } = await timedClaim(free);
+      if (stopping.signal.aborted) {
+        if (jobs.length > 0) {
+          log.info({ count: jobs.length }, 'claimed jobs left for lease expiry during drain');
+        }
+        return [];
+      }
+      return jobs.map((job) => ({ job, work: dispatch(job, claimedAt) }));
+    } finally {
+      reservedSlots -= free;
+      notifyLoop();
+    }
+  }
+
   async function pollLoop(): Promise<void> {
     let idleMs = pollMinMs;
     const backOff = async (): Promise<void> => {
@@ -390,31 +412,30 @@ export function createRunner(deps: RunnerDeps): Runner {
       idleMs = Math.min(idleMs * 2, pollMaxMs);
     };
     while (!stopping.signal.aborted) {
-      const free = concurrency - inFlight.size;
+      const free = concurrency - inFlight.size - reservedSlots;
       if (free <= 0) {
         await new Promise<void>((resolve) => {
           wakeLoop = resolve;
         });
         continue;
       }
-      let claimed: { jobs: ClaimedJob[]; claimedAt: Stopwatch };
+      let claimed: Array<{ job: ClaimedJob; work: Promise<boolean> }>;
       try {
-        claimed = await timedClaim(free);
+        claimed = await claimAndDispatch();
       } catch (err) {
         // Pino would serialize the message; the name is enough to tell an outage from a bug.
         log.error({ err_name: errorName(err) }, 'claim failed; backing off');
         await backOff();
         continue;
       }
-      const { jobs, claimedAt } = claimed;
-      if (jobs.length === 0) {
+      if (claimed.length === 0) {
         await backOff();
         continue;
       }
       idleMs = pollMinMs;
-      for (const job of jobs) {
+      for (const { job, work } of claimed) {
         // Last resort: runJob and releaseJob handle their own errors, so only a bug lands here.
-        void dispatch(job, claimedAt).catch((err: unknown) => {
+        void work.catch((err: unknown) => {
           log.error(
             { ...jobLogFields(job), err_name: errorName(err) },
             'job dispatch rejected; the job is reclaimed after its lease',
@@ -473,11 +494,8 @@ export function createRunner(deps: RunnerDeps): Runner {
     },
 
     async runOnce(): Promise<number> {
-      if (stopping.signal.aborted) return 0;
-      const free = concurrency - inFlight.size;
-      if (free <= 0) return 0;
-      const { jobs, claimedAt } = await timedClaim(free);
-      const ran = await Promise.all(jobs.map((job) => dispatch(job, claimedAt)));
+      const claimed = await claimAndDispatch();
+      const ran = await Promise.all(claimed.map(({ work }) => work));
       return ran.filter(Boolean).length;
     },
   };

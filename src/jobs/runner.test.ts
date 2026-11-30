@@ -437,6 +437,47 @@ function claimRecordingDb(): {
   };
 }
 
+function holdFirstClaimCommit(): {
+  db: Db;
+  waiting: Promise<void>;
+  committed: Promise<void>;
+  resume: () => void;
+} {
+  const hold = gate();
+  const reached = Promise.withResolvers<void>();
+  const committed = Promise.withResolvers<void>();
+  let held = false;
+  const pool = new pg.Pool({ connectionString: tdb.url });
+  pool.on('connect', (client) => {
+    let claiming = false;
+    const query = client.query.bind(client) as unknown as (
+      text: unknown,
+      values?: unknown,
+    ) => Promise<unknown>;
+    client.query = ((text: unknown, values?: unknown): Promise<unknown> => {
+      if (typeof text === 'string' && /skip\s+locked/i.test(text)) claiming = true;
+      if (text === 'commit' && claiming && !held) {
+        held = true;
+        reached.resolve();
+        return hold.opened
+          .then(() => query(text, values))
+          .then((result) => {
+            committed.resolve();
+            return result;
+          });
+      }
+      if (text === 'commit' || text === 'rollback') claiming = false;
+      return query(text, values);
+    }) as unknown as typeof client.query;
+  });
+  return {
+    db: createDb(pool),
+    waiting: reached.promise,
+    committed: committed.promise,
+    resume: hold.open,
+  };
+}
+
 // Stops the loop before its pool goes away, so a failed wait is not buried under claim errors.
 async function drainThenDestroy(runner: Runner, db: Db): Promise<void> {
   await runner.drain(5_000, 1_000);
@@ -1145,6 +1186,40 @@ describe(`${ADR_0001_WALL_CAP}`, () => {
 });
 
 describe(`${ADR_0004_CONCURRENCY}`, () => {
+  it.each(['runOnce', 'poll'] as const)(
+    'reserves capacity while a %s claim is pending',
+    async (mode) => {
+      await enqueueJob('process_inbox');
+      await enqueueJob('process_inbox');
+      const blocked = holdFirstClaimCommit();
+      const started: string[] = [];
+      const runner = runnerWith(
+        {
+          process_inbox: async (ctx) => {
+            started.push(ctx.job.id);
+          },
+        },
+        {
+          db: blocked.db,
+          concurrency: 1,
+        },
+      );
+      try {
+        const first = mode === 'runOnce' ? track(runner.runOnce()) : undefined;
+        if (mode === 'poll') runner.start();
+        await blocked.waiting;
+        expect(await runner.runOnce()).toBe(0);
+        expect(started).toHaveLength(0);
+        blocked.resume();
+        if (first !== undefined) await first;
+        else await until(() => started.length > 0, 'the held claim to dispatch');
+        expect(started.length).toBeGreaterThan(0);
+      } finally {
+        blocked.resume();
+        await drainThenDestroy(runner, blocked.db);
+      }
+    },
+  );
   it('with concurrency 2, never more than 2 handlers run at once and every queued job runs', async () => {
     const ids: string[] = [];
     for (let i = 0; i < 6; i++) ids.push(await enqueueJob('process_inbox'));
@@ -1420,6 +1495,45 @@ describe(`${ADR_0001_CLAIM_SECONDS}`, () => {
 });
 
 describe(`${DESIGN_DRAIN}`, () => {
+  it.each([
+    { mode: 'runOnce', afterDeadline: false },
+    { mode: 'runOnce', afterDeadline: true },
+    { mode: 'poll', afterDeadline: false },
+    { mode: 'poll', afterDeadline: true },
+  ] as const)(
+    'never starts a late $mode claim after drain begins (deadline=$afterDeadline)',
+    async ({ mode, afterDeadline }) => {
+      const id = await enqueueJob('process_inbox');
+      const blocked = holdFirstClaimCommit();
+      let started = false;
+      const runner = runnerWith(
+        {
+          process_inbox: async () => {
+            started = true;
+          },
+        },
+        { db: blocked.db },
+      );
+      try {
+        const run = mode === 'runOnce' ? track(runner.runOnce()) : undefined;
+        if (mode === 'poll') runner.start();
+        await blocked.waiting;
+        const draining = track(runner.drain(200, 100));
+        if (afterDeadline) await draining;
+        else await delay(150);
+        blocked.resume();
+        await blocked.committed;
+        if (run !== undefined) await run;
+        await draining;
+        if (mode === 'poll' && afterDeadline) await runner.drain(5_000, 1_000);
+        expect(started).toBe(false);
+        expect((await jobRow(id)).status).toBe('running');
+      } finally {
+        blocked.resume();
+        await drainThenDestroy(runner, blocked.db);
+      }
+    },
+  );
   it('drain stops claiming and waits for a running handler that finishes before the abort margin', async () => {
     const id = await enqueueJob('process_inbox');
     const hold = gate();
