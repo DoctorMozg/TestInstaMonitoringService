@@ -5,8 +5,10 @@ groups:
     rules:
       # The floor of 0.01 acks/s is a placeholder, tuned after launch.
       # or vector(0) keeps the rule firing when no api target is scraped at all.
+      # Only 200s count: in a Postgres outage ingest answers 5xx and Meta redelivers, and
+      # unauthenticated 401s keep arriving, so all-status acks stay high (ADR-0004).
       - alert: WebhookRateBelowFloor
-        expr: '(sum(rate(webhook_acks_total[5m])) or vector(0)) < 0.01'
+        expr: '(sum(rate(webhook_acks_total{status="200"}[5m])) or vector(0)) < 0.01'
         for: 15m
         labels:
           severity: warning
