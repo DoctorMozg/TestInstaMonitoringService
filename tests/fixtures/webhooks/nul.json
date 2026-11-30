@@ -1,0 +1,33 @@
+{
+  "_note": "U17: UNVERIFIED against a real payload",
+  "object": "instagram",
+  "entry": [
+    {
+      "id": "17841400000000001",
+      "time": 1767225000,
+      "changes": [
+        {
+          "field": "comments",
+          "value": {
+            "id": "18000000000\u00000000008",
+            "text": "pri\u0000cing",
+            "from": { "id": "50000000\u000000000007", "username": "buyer\u0000_seven" },
+            "media": { "id": "17900000000000001" },
+            "extra\u0000key": "kept",
+            "timestamp": 1767225300
+          }
+        },
+        {
+          "field": "comments",
+          "value": {
+            "id": "18000000000000009",
+            "text": "pricing",
+            "from": { "id": "5000000000000008", "username": "buyer_eight" },
+            "media": { "id": "17900000000000001" },
+            "timestamp": "not\u0000a-time"
+          }
+        }
+      ]
+    }
+  ]
+}

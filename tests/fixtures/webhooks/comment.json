@@ -1,0 +1,22 @@
+{
+  "_note": "U17: UNVERIFIED against a real payload",
+  "object": "instagram",
+  "entry": [
+    {
+      "id": "17841400000000001",
+      "time": 1767225000,
+      "changes": [
+        {
+          "field": "comments",
+          "value": {
+            "id": "18000000000000001",
+            "text": "pricing please",
+            "from": { "id": "5000000000000001", "username": "buyer_one" },
+            "media": { "id": "17900000000000001", "media_product_type": "FEED" },
+            "timestamp": "2025-12-31T23:55:00+00:00"
+          }
+        }
+      ]
+    }
+  ]
+}
