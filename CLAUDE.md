@@ -45,7 +45,8 @@ Chosen from `.mz/research/2026_11_28_research_automation_backend_strict_ts.md`. 
 ## Commands
 
 - `pnpm install --frozen-lockfile`: install exactly what `pnpm-lock.yaml` pins.
-- `pnpm check:fast`: typecheck, lint, knip, format check, Clock script and import-direction script. The commit hook runs it; no Docker needed.
+- `pnpm check:fast`: oxlint plugin check, typecheck, lint, knip, format check, Clock script and import-direction script. The commit hook runs it; no Docker needed.
+- `pnpm check:lint-config`: fail if `.oxlintrc.json` `plugins` drops `eslint` or `oxc`, or if `oxlint --print-config` shows no `oxc/` rules in effect (part of `check:fast`).
 - `pnpm check`: `check:fast` plus `db:types:check`, the Vitest suites and the start checks. CI runs it; needs Docker.
 - `pnpm test`: run every Vitest suite.
 - `pnpm vitest run <file>`: run a single test file.
@@ -71,7 +72,7 @@ Notes:
 - kysely-codegen 0.20.0 calls `require("typescript").createSourceFile` (`dist/generator/parser/type-expression-parser.js:46`, for RawExpression nodes and string overrides), which TS 7.0.2 lacks, so U22 may need the `@typescript/typescript6` alias from "TypeScript 7 constraints".
 - Tool package types: typescript (`./lib/version.cjs` + `version.d.cts`) and oxlint (`dist/index.d.ts`) are probed; oxlint-tsgolint has no types, so isn't importable.
 - Floating-promise wiring check: a temporary `tests/floating-promise.test.ts` failed `pnpm lint` with `typescript(no-floating-promises): Promises must be awaited, add void operator to ignore.`, then the file was removed.
-- oxlint `plugins` replaces the defaults, so `oxc` is off.
+- oxlint `plugins` replaces the default set, so it lists `eslint` and `oxc` explicitly. On oxlint 1.95 the eslint rules stayed on without `eslint` listed, but the `oxc` correctness rules (e.g. `erasing-op`, `bad-comparison-sequence`) were off until added; `pnpm check:lint-config` guards both.
 - `CLAUDE.md` is in `.prettierignore`: Prettier would rewrite the governance block's `*emphasis*` as `_emphasis_`. So this Commands section isn't format-checked either.
 
 <!-- mz-gov:governance-policy v=0.64.4 start -->
