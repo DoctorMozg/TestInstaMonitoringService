@@ -667,6 +667,82 @@ describe(`${ADR_0001_FENCING}`, () => {
 });
 
 describe(`${ADR_0001_LEASE}`, () => {
+  it('does not start a handler when claiming consumes the renewal window', async () => {
+    const pool = new pg.Pool({ connectionString: tdb.url });
+    pool.on('connect', (client) => {
+      const query = client.query.bind(client) as unknown as (
+        text: unknown,
+        values?: unknown,
+      ) => Promise<unknown>;
+      client.query = ((text: unknown, values?: unknown): Promise<unknown> =>
+        text === 'commit'
+          ? delay(250).then(() => query(text, values))
+          : query(text, values)) as unknown as typeof client.query;
+    });
+    const db = createDb(pool);
+    let handled = false;
+    const runner = runnerWith(
+      {
+        process_inbox: async () => {
+          handled = true;
+        },
+      },
+      { db, leaseMs: 300, heartbeatMs: 100 },
+    );
+    try {
+      const id = await enqueueJob('process_inbox');
+      expect(await runner.runOnce()).toBe(0);
+      expect(handled).toBe(false);
+      expect((await jobRow(id)).status).toBe('running');
+    } finally {
+      await runner.drain(5_000, 1_000);
+      await destroyDb(db);
+    }
+  });
+
+  it('does not renew after a delayed heartbeat transaction resumes after abort', async () => {
+    const blocked = gate();
+    let blockedCount = 0;
+    let updates = 0;
+    let commits = 0;
+    const pool = new pg.Pool({ connectionString: tdb.url });
+    pool.on('connect', (client) => {
+      const query = client.query.bind(client) as unknown as (
+        text: unknown,
+        values?: unknown,
+      ) => Promise<unknown>;
+      client.query = ((text: unknown, values?: unknown): Promise<unknown> => {
+        if (typeof text === 'string' && text.startsWith('SET LOCAL statement_timeout')) {
+          blockedCount += 1;
+          return blocked.opened.then(() => query(text, values));
+        }
+        if (typeof text === 'string' && HEARTBEAT_SQL.test(text)) updates += 1;
+        if (text === 'commit') commits += 1;
+        return query(text, values);
+      }) as unknown as typeof client.query;
+    });
+    const db = createDb(pool);
+    const runner = runnerWith(
+      { process_inbox: async ({ signal }) => aborted(signal) },
+      { db, concurrency: 1, leaseMs: 1_000, heartbeatMs: 50, wallCapMs: 200 },
+    );
+    try {
+      const id = await enqueueJob('process_inbox');
+      const run = track(runner.runOnce());
+      await until(() => blockedCount > 0, 'heartbeat transaction setup to block');
+      clock.advance(MINUTE_MS);
+      await run;
+      blocked.open();
+      await until(() => commits >= 1 + blockedCount, 'delayed heartbeat transactions to finish');
+      expect(updates).toBe(0);
+      expect((await jobRow(id)).lease_until).toEqual(at(T0, 1_000));
+    } finally {
+      blocked.open();
+      await runner.drain(5_000, 1_000);
+      await destroyDb(db);
+    }
+  });
+
   it("a running job's heartbeat moves lease_until to the Clock's now + leaseMs", async () => {
     const id = await enqueueJob('process_inbox');
     const hold = gate();

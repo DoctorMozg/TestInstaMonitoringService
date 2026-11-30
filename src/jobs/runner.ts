@@ -242,7 +242,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     handler: JobHandler,
     body: unknown,
     claimedAt: Stopwatch,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const lease: JobLease = { id: job.id, leaseToken: job.leaseToken };
     const controller = new AbortController();
     let beatTimer: NodeJS.Timeout | undefined;
@@ -265,17 +265,19 @@ export function createRunner(deps: RunnerDeps): Runner {
     const abortForDrain = (): void => abort('worker draining');
     aborters.add(abortForDrain);
 
+    const expire = (): void => {
+      log.error(
+        { ...jobLogFields(job), renew_deadline_ms: renewDeadlineMs },
+        'lease renewal deadline passed; aborting the job',
+      );
+      abort('lease renewal deadline');
+    };
     const armDeadline = (): void => {
       clearTimeout(deadlineTimer);
       // Rounded up: a timer that fires early would abort before the deadline has passed.
       const leftMs = Math.max(0, Math.ceil(renewDeadlineMs - renewedAt.elapsedMs()));
-      deadlineTimer = setTimeout(() => {
-        log.error(
-          { ...jobLogFields(job), renew_deadline_ms: renewDeadlineMs },
-          'lease renewal deadline passed; aborting the job',
-        );
-        abort('lease renewal deadline');
-      }, leftMs);
+      if (leftMs === 0) expire();
+      else deadlineTimer = setTimeout(expire, leftMs);
     };
     const scheduleBeat = (ms: number): void => {
       clearTimeout(beatTimer);
@@ -293,9 +295,19 @@ export function createRunner(deps: RunnerDeps): Runner {
       // A synchronous throw (clock, argument checks) becomes a rejection, i.e. a failed beat.
       // The server bounds the UPDATE; the capacity limit also covers checkout and commit stalls.
       const call = (async () =>
-        withTx(db, (tx) => heartbeat(tx, lease, { now: clock.now(), leaseMs }), {
-          statementTimeoutMs: retryMs,
-        }))();
+        withTx(
+          db,
+          async (tx) => {
+            if (!beating) return false;
+            const now = clock.now();
+            if (renewedAt.elapsedMs() >= renewDeadlineMs) expire();
+            if (!beating) return false;
+            return heartbeat(tx, lease, { now, leaseMs });
+          },
+          {
+            statementTimeoutMs: retryMs,
+          },
+        ))();
       // Still pending at retryMs, the call counts as failed and the next beat goes out.
       beatTimer = setTimeout(() => {
         log.warn({ ...jobLogFields(job), timeout_ms: retryMs }, 'heartbeat timed out; retrying');
@@ -317,7 +329,8 @@ export function createRunner(deps: RunnerDeps): Runner {
             armDeadline();
           }
           // Counted from the beat's start, so a slow success does not eat the retry window.
-          if (seq === latestBeat) scheduleBeat(Math.max(0, heartbeatMs - sw.elapsedMs()));
+          if (beating && seq === latestBeat)
+            scheduleBeat(Math.max(0, heartbeatMs - sw.elapsedMs()));
         },
         (err: unknown) => {
           pendingHeartbeats -= 1;
@@ -328,14 +341,16 @@ export function createRunner(deps: RunnerDeps): Runner {
       );
     };
     armDeadline();
-    scheduleBeat(heartbeatMs);
+    if (beating) scheduleBeat(heartbeatMs);
     const wallCapTimer = setTimeout(() => {
       log.warn({ ...jobLogFields(job), wall_cap_ms: wallCapMs }, 'job hit its wall-time cap');
       abort('wall-time cap');
     }, wallCapMs);
 
     try {
-      await runWithLogContext(contextFields(job), async () => {
+      return await runWithLogContext(contextFields(job), async () => {
+        if (beating && renewedAt.elapsedMs() >= renewDeadlineMs) expire();
+        if (!beating) return false;
         try {
           await handler({ job, body, signal: controller.signal, clock, log });
         } catch (err) {
@@ -345,6 +360,7 @@ export function createRunner(deps: RunnerDeps): Runner {
             fail(tx, l, { message }, { now: clock.now(), post }),
           );
         }
+        return true;
       });
     } finally {
       stopBeats();
@@ -353,11 +369,11 @@ export function createRunner(deps: RunnerDeps): Runner {
     }
   }
 
-  // Resolves true when a handler ran (even if it threw), false when the job was released.
+  // Resolves true only when a handler ran, even if it threw.
   function dispatch(job: ClaimedJob, claimedAt: Stopwatch): Promise<boolean> {
     const d = classify(job);
     const work = d.run
-      ? runJob(job, d.handler, d.body, claimedAt).then(() => true)
+      ? runJob(job, d.handler, d.body, claimedAt)
       : releaseJob(job, d.reason).then(() => false);
     const tracked = work.finally(() => {
       inFlight.delete(tracked);
