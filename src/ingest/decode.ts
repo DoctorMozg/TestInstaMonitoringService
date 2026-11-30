@@ -13,17 +13,21 @@ type StoredItem = { entry: { id: unknown; time: unknown }; item: unknown };
 type EventFields = Omit<IngestEvent, 'id' | 'jobId'>;
 type Ids = { eventKind: EventKind; externalId: string; senderId: string | null };
 type ItemResult = (Ids & { ownTime: Date | undefined }) | { error: string };
+type DecodedFields = { fields: EventFields; stripped: boolean };
 
 const platformId = z.string().min(1);
 
-const epoch = (unitMs: number) =>
-  z
-    .number()
-    .transform((n) => new Date(n * unitMs))
-    .refine((d) => !Number.isNaN(d.getTime()), { error: 'epoch out of range' });
+// JSON.stringify writes years past 9999 as +0YYYYY, which the ingest CTE cannot parse;
+// the window also turns ms-read-as-seconds into a fallback row.
+const EARLIEST_EVENT_MS = Date.UTC(2000, 0, 1);
+const LATEST_EVENT_MS = Date.UTC(2101, 0, 1);
+const inWindow = (d: Date): boolean =>
+  d.getTime() >= EARLIEST_EVENT_MS && d.getTime() < LATEST_EVENT_MS;
+const OUT_OF_WINDOW = { error: 'expected a time in years 2000..2100' };
 
-const epochSeconds = epoch(1000);
-const epochMs = epoch(1);
+const epoch = (unitMs: number) => z.number().transform((n) => new Date(n * unitMs));
+const epochSeconds = epoch(1000).refine(inWindow, OUT_OF_WINDOW);
+const epochMs = epoch(1).refine(inWindow, OUT_OF_WINDOW);
 
 // Graph API style offsets come without a colon (+0000); ISO 8601 allows both, Zod's RFC 3339 check only one.
 const isoTimestamp = z
@@ -36,10 +40,12 @@ const commentSchema = z.object({
   value: z.object({
     id: platformId,
     from: z.object({ id: platformId }),
+    // The window refine sits outside the union so its message is not replaced by the union's.
     timestamp: z
-      .union([isoTimestamp, epochSeconds], {
+      .union([isoTimestamp, epoch(1000)], {
         error: 'expected an ISO 8601 string or epoch seconds',
       })
+      .refine(inWindow, OUT_OF_WINDOW)
       .optional(),
   }),
 });
@@ -54,15 +60,17 @@ const echoSchema = z.object({
 });
 const messagingOtherSchema = z.object({ timestamp: epochMs.optional() });
 
-// A missing or unreadable entry.id or entry.time turns the entry's items into fallback rows, not a 400.
+// Entries are parsed one at a time, so a malformed entry becomes one fallback row and its siblings
+// still ingest; a missing or unreadable entry.id or entry.time only turns its items into fallbacks.
 const entryHead = { id: z.unknown().optional(), time: z.unknown().optional() };
 const entrySchema = z.object({
   ...entryHead,
   changes: z.array(z.unknown()).optional(),
   messaging: z.array(z.unknown()).optional(),
 });
-const webhookSchema = z.object({ object: z.literal('instagram'), entry: z.array(entrySchema) });
+const webhookSchema = z.object({ object: z.literal('instagram'), entry: z.array(z.unknown()) });
 const storedSchema = z.object({ entry: z.object(entryHead), item: z.unknown() });
+const storedEntrySchema = z.object({ entry: z.unknown(), item: z.null() });
 
 // Issue paths come from schema keys and array indexes and Zod 4 messages carry no input values,
 // so the text never quotes payload content.
@@ -78,6 +86,8 @@ function describeIssues(error: z.ZodError, root: string): string {
 }
 
 function canonicalJson(value: unknown): string {
+  // Top-level undefined hashes like null, as undefined array slots already do; update() rejects undefined.
+  if (value === undefined) return 'null';
   if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v ?? null)).join(',')}]`;
   if (value !== null && typeof value === 'object') {
     const fields = Object.entries(value)
@@ -95,6 +105,10 @@ export function canonicalJsonSha256(value: unknown): string {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function readAccountId(id: unknown): string | null {
+  return typeof id === 'string' && id !== '' ? id : null;
 }
 
 function hashed(eventKind: EventKind, item: unknown, ownTime: Date | undefined): ItemResult {
@@ -162,13 +176,10 @@ function decodeEntryItem(
   return { ...ids, eventAt: fallback.data };
 }
 
-function decodeFields(
-  raw: StoredItem,
-  receivedAt: Date,
-): { fields: EventFields; stripped: boolean } {
+function decodeFields(raw: StoredItem, receivedAt: Date): DecodedFields {
   const { value: stored, stripped } = stripNul(raw);
   const { id, time } = stored.entry;
-  const accountId = typeof id === 'string' && id !== '' ? id : null;
+  const accountId = readAccountId(id);
   const common = { platform: 'instagram', accountId, receivedAt, payload: stored } as const;
   const decoded = decodeEntryItem(accountId, time, stored.item);
   if (!('error' in decoded)) {
@@ -185,6 +196,36 @@ function decodeFields(
   return { fields, stripped };
 }
 
+// Stored as { entry, item: null } so decodeStoredEntry can re-decode the whole entry later.
+function decodeMalformedEntry(raw: unknown, error: string, receivedAt: Date): DecodedFields {
+  const { value: entry, stripped } = stripNul(raw);
+  const fields: EventFields = {
+    platform: 'instagram',
+    accountId: isRecord(entry) ? readAccountId(entry['id']) : null,
+    eventKind: 'other',
+    externalId: `other:${canonicalJsonSha256(entry)}`,
+    eventAt: receivedAt,
+    receivedAt,
+    senderId: null,
+    payload: { entry, item: null },
+    decodeError: stripped ? `${error}; NUL stripped` : error,
+  };
+  return { fields, stripped };
+}
+
+function decodeEntry(
+  raw: unknown,
+  root: string,
+  receivedAt: Date,
+): DecodedFields[] | { error: string } {
+  const entry = entrySchema.safeParse(raw);
+  if (!entry.success) return { error: describeIssues(entry.error, root) };
+  const { id, time, changes = [], messaging = [] } = entry.data;
+  return [...changes, ...messaging].map((item) =>
+    decodeFields({ entry: { id, time }, item }, receivedAt),
+  );
+}
+
 export function decodeWebhook(
   body: unknown,
   opts: DecodeOptions,
@@ -194,12 +235,12 @@ export function decodeWebhook(
   const events: IngestEvent[] = [];
   let decodeErrors = 0;
   let nulStripped = 0;
-  for (const entry of parsed.data.entry) {
-    for (const item of [...(entry.changes ?? []), ...(entry.messaging ?? [])]) {
-      const { fields, stripped } = decodeFields(
-        { entry: { id: entry.id, time: entry.time }, item },
-        opts.receivedAt,
-      );
+  for (const [i, raw] of parsed.data.entry.entries()) {
+    const decoded = decodeEntry(raw, `body.entry[${String(i)}]`, opts.receivedAt);
+    const results = Array.isArray(decoded)
+      ? decoded
+      : [decodeMalformedEntry(raw, decoded.error, opts.receivedAt)];
+    for (const { fields, stripped } of results) {
       if (fields.decodeError !== null) decodeErrors += 1;
       if (stripped) nulStripped += 1;
       events.push({ id: opts.newId(), jobId: opts.newId(), ...fields });
@@ -221,4 +262,23 @@ export function decodeStoredItem(
   );
   if (fields.decodeError !== null) return { error: fields.decodeError };
   return { event: { id: opts.newId(), jobId: opts.newId(), ...fields } };
+}
+
+export function decodeStoredEntry(
+  stored: unknown,
+  opts: DecodeOptions,
+): { events: IngestEvent[] } | { error: string } {
+  const parsed = storedEntrySchema.safeParse(stored);
+  if (!parsed.success) return { error: describeIssues(parsed.error, 'stored') };
+  const { entry } = parsed.data;
+  // An item row whose item was null also stores item: null; decodeEntry would read its entry
+  // as empty and report a false recovery.
+  if (isRecord(entry) && entry['changes'] === undefined && entry['messaging'] === undefined) {
+    return { error: 'stored.entry: expected changes or messaging' };
+  }
+  const decoded = decodeEntry(entry, 'stored.entry', opts.receivedAt);
+  if (!Array.isArray(decoded)) return decoded;
+  return {
+    events: decoded.map(({ fields }) => ({ id: opts.newId(), jobId: opts.newId(), ...fields })),
+  };
 }
