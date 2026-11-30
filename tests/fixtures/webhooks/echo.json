@@ -1,0 +1,22 @@
+{
+  "_note": "U17: UNVERIFIED against a real payload",
+  "object": "instagram",
+  "entry": [
+    {
+      "id": "17841400000000001",
+      "time": 1767225000,
+      "messaging": [
+        {
+          "sender": { "id": "17841400000000001" },
+          "recipient": { "id": "5000000000000001" },
+          "timestamp": 1767225480000,
+          "message": {
+            "mid": "aWdfZAG1faXRlbToxOkVDSE8wMDE",
+            "text": "What is your email?",
+            "is_echo": true
+          }
+        }
+      ]
+    }
+  ]
+}
