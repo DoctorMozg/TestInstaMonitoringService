@@ -312,6 +312,7 @@ describe(`${ADR_0008_ROW_16}`, () => {
         priority: KIND_SPECS.process_inbox.priority,
         run_at: T1,
         attempts: 0,
+        attempt_started: false,
         max_attempts: KIND_SPECS.process_inbox.maxAttempts,
         status: 'queued',
         lease_token: null,

@@ -192,6 +192,7 @@ describe(`${ADR_0001_ENQUEUE}`, () => {
       },
       status: 'queued',
       attempts: 0,
+      attempt_started: false,
       run_at: T1,
       created_at: T0,
       account_id: ACCT_A,
