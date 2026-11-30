@@ -4,11 +4,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
 import pg from 'pg';
 import pino from 'pino';
-import type { Logger } from 'pino';
+import type { Logger, LoggerOptions } from 'pino';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { FakeClock } from '../../tests/support/fake-clock.ts';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
-import { startStopwatch } from '#clock/clock';
+import { startStopwatch, type Clock } from '#clock/clock';
 import { createDb, destroyDb, sqlOf, withTx, type Db, type Tx } from '#db/connection';
 import type { Json } from '#db/types';
 import { currentLogFields, type LogFields } from '#shared/log-context';
@@ -43,6 +43,8 @@ const DESIGN_DRAIN =
   'Design: "worker: stop claiming, wait up to 25 s for running jobs, exit; unfinished jobs are reclaimed when their lease expires and take the ambiguous-send path if they were mid-send."';
 const ADR_0006_LOG_CONTEXT =
   'ADR-0006: "An AsyncLocalStorage context is set by the jobs runner for each claimed job and by the Fastify request hook for each request, so run, job and account ids appear on every line."';
+const ADR_0005_STALL =
+  'ADR-0005: "A stall longer than the lease can still produce a second send; fencing keeps the database consistent, it cannot unsend."';
 
 const T0 = new Date('2026-01-01T12:00:00.000Z');
 const MINUTE_MS = 60_000;
@@ -55,6 +57,16 @@ const WALL_CAP_MS = 300_000;
 const POLL_MIN_MS = 10;
 const POLL_MAX_MS = 50;
 const FAST_HEARTBEAT_MS = 20;
+// ADR-0001's 3:1 lease-to-heartbeat ratio, scaled down to real milliseconds.
+const FAULT_LEASE_MS = 3_000;
+const FAULT_HEARTBEAT_MS = 1_000;
+const FAULT_RENEW_DEADLINE_MS = FAULT_LEASE_MS - FAULT_HEARTBEAT_MS;
+const FAULT_BEAT_BOUND_MS = FAULT_HEARTBEAT_MS / 2;
+// Outlasts the per-beat bound, yet lands before the renewal deadline.
+const FAULT_LATE_MS = FAULT_BEAT_BOUND_MS + 200;
+const FAULT_WAIT_MS = 3 * FAULT_LEASE_MS;
+// Timers may fire a few milliseconds early against the stopwatch.
+const TIMER_JITTER_MS = 5;
 const WAIT_DEADLINE_MS = 10_000;
 const WAIT_STEP_MS = 5;
 const ACCT_A = 'acct-a';
@@ -63,6 +75,25 @@ const PINO_ERROR = 50;
 const DEAD_LINE_MSG = 'job dead';
 const UNKNOWN_PAYLOAD_V = 'unknown_payload_v';
 const PAYLOAD_SENTINEL = 'p-sentinel-5b7d';
+const UNKNOWN_KIND = 'retired_kind';
+const HEARTBEAT_OUTAGE_TEXT = 'heartbeat outage injected by the test';
+// The runner's observable log messages.
+const RENEWAL_DEADLINE_MSG = 'lease renewal deadline passed; aborting the job';
+const HEARTBEAT_FAILED_MSG = 'heartbeat failed';
+const HEARTBEAT_TIMED_OUT_MSG = 'heartbeat timed out; retrying';
+const HEARTBEAT_LOST_MSG = 'heartbeat found the job no longer held; aborting it';
+// The reasons the runner aborts a job's signal with.
+const DEADLINE_ABORT_REASON = 'lease renewal deadline';
+const LEASE_LOST_ABORT_REASON = 'heartbeat lost the lease';
+const HANDLER_THREW_MSG = 'job handler threw';
+const DISPATCH_REJECTED_MSG = 'job dispatch rejected; the job is reclaimed after its lease';
+// pg-protocol names every server error after its protocol message type.
+const PG_ERROR_NAME = 'error';
+// Covers the BEGIN and SET LOCAL round trips before the UPDATE, the cancel itself and polling.
+const DB_CANCEL_MARGIN_MS = 250;
+// The runner's fallbacks for a thrown value it cannot read.
+const UNPRINTABLE_FAILURE = 'object: [unprintable]';
+const UNKNOWN_ERROR_NAME = 'unknown';
 
 // Stand-ins for payloads written by the previous release: every kind's v1 body.
 const V1_FIXTURES: Record<JobKind, unknown> = {
@@ -98,7 +129,7 @@ function isRecord(v: unknown): v is Line {
 }
 
 // Plain pino without redaction, so a payload or message leak is not masked.
-function capture(): Capture {
+function capture(options: LoggerOptions = {}): Capture {
   const chunks: string[] = [];
   const destination = new Writable({
     write(chunk: Buffer, _enc, cb: () => void) {
@@ -116,7 +147,7 @@ function capture(): Capture {
         if (!isRecord(parsed)) throw new Error(`log line is not a JSON object: ${l}`);
         return parsed;
       });
-  return { logger: pino({ level: 'debug' }, destination), lines, raw };
+  return { logger: pino({ level: 'debug', ...options }, destination), lines, raw };
 }
 
 beforeAll(async () => {
@@ -423,6 +454,145 @@ function gaps(times: readonly number[]): number[] {
   return times.slice(1).map((t, i) => t - required(times[i], `claim time ${String(i)}`));
 }
 
+type HeartbeatFault = 'pass' | 'reject' | 'hang' | 'late';
+type HeartbeatFaultDb = {
+  db: Db;
+  beats: readonly HeartbeatFault[];
+  releaseHangs: () => void;
+};
+
+// Kysely's text for the heartbeat UPDATE; every other jobs UPDATE sets "status" first.
+const HEARTBEAT_SQL = /^update "jobs" set "lease_until" = greatest\("lease_until", \$1\) where/i;
+
+class HeartbeatOutageError extends Error {
+  constructor() {
+    super(HEARTBEAT_OUTAGE_TEXT);
+    this.name = 'HeartbeatOutageError';
+  }
+}
+
+class HangReleasedError extends Error {
+  constructor() {
+    super('hung heartbeat released by the test');
+    this.name = 'HangReleasedError';
+  }
+}
+
+class ClockOutageError extends Error {
+  constructor() {
+    super('clock outage injected by the test');
+    this.name = 'ClockOutageError';
+  }
+}
+
+class LogSinkError extends Error {
+  constructor() {
+    super('log sink failure injected by the test');
+    this.name = 'LogSinkError';
+  }
+}
+
+class UnreadableFieldError extends Error {
+  constructor() {
+    super('unreadable error injected by the test');
+    this.name = 'UnreadableFieldError';
+  }
+}
+
+// Stands for a database outage, a stuck connection or a slow commit during heartbeats; a hung
+// query must be released before the pool can end.
+function heartbeatFaultDb(plan: (beat: number) => HeartbeatFault): HeartbeatFaultDb {
+  const beats: HeartbeatFault[] = [];
+  const hung: Array<(err: Error) => void> = [];
+  const pool = new pg.Pool({ connectionString: tdb.url });
+  pool.on('connect', (client) => {
+    // client.query is a set of overloads; the wrapper only needs its (text, values) promise form.
+    const query = client.query.bind(client) as unknown as (
+      text: unknown,
+      values?: unknown,
+    ) => Promise<unknown>;
+    client.query = ((text: unknown, values?: unknown): Promise<unknown> => {
+      if (typeof text !== 'string' || !HEARTBEAT_SQL.test(text)) return query(text, values);
+      const fault = plan(beats.length);
+      beats.push(fault);
+      switch (fault) {
+        case 'reject':
+          return Promise.reject(new HeartbeatOutageError());
+        case 'hang': {
+          const { promise, reject } = Promise.withResolvers<never>();
+          hung.push(reject);
+          return promise;
+        }
+        case 'late':
+          return delay(FAULT_LATE_MS).then(() => query(text, values));
+        case 'pass':
+          return query(text, values);
+      }
+    }) as unknown as typeof client.query;
+  });
+  return {
+    db: createDb(pool),
+    beats,
+    releaseHangs: () => {
+      for (const reject of hung.splice(0)) reject(new HangReleasedError());
+    },
+  };
+}
+
+// Drain first so the runner ignores the released hangs; a hung client blocks pool.end().
+async function faultCleanup(runner: Runner, faults: HeartbeatFaultDb): Promise<void> {
+  try {
+    await runner.drain(5_000, 1_000);
+  } finally {
+    try {
+      faults.releaseHangs();
+    } finally {
+      await destroyDb(faults.db);
+    }
+  }
+}
+
+function messages(lines: readonly Line[], msg: string): Line[] {
+  return lines.filter((l) => l['msg'] === msg);
+}
+
+// Each sample counts heartbeat UPDATEs waiting on a lock; a statement is one pid and query_start,
+// and its wait is measured on the test's stopwatch because SQL clock reads are banned.
+function lockedHeartbeatSampler(): { sample: () => Promise<number>; longestWaitMs: () => number } {
+  const sw = startStopwatch();
+  const firstSeen = new Map<string, number>();
+  let longest = 0;
+  return {
+    sample: async () => {
+      const { rows } = await sql<{ pid: number; query: string; query_start: Date | null }>`
+        SELECT pid, query, query_start FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid()
+          AND state = 'active' AND wait_event_type = 'Lock'`.execute(tdb.sql);
+      const blocked = rows.filter((r) => HEARTBEAT_SQL.test(r.query));
+      const atMs = sw.elapsedMs();
+      for (const r of blocked) {
+        const key = `${String(r.pid)}:${String(r.query_start?.getTime())}`;
+        const since = firstSeen.get(key) ?? atMs;
+        firstSeen.set(key, since);
+        longest = Math.max(longest, atMs - since);
+      }
+      return blocked.length;
+    },
+    longestWaitMs: () => longest,
+  };
+}
+
+// Throws from a getter the runner reads when it reports a handler failure.
+function unreadableError(field: 'name' | 'message'): Error {
+  const err = new UnreadableFieldError();
+  Object.defineProperty(err, field, {
+    get(): never {
+      throw new Error(`${field} getter failure injected by the test`);
+    },
+  });
+  return err;
+}
+
 describe(`${ADR_0001_FENCING}`, () => {
   it('a worker blocked past its lease cannot commit: the reclaiming worker completes and the stale complete returns lease_lost', async () => {
     const id = await enqueueJob('process_inbox');
@@ -524,6 +694,332 @@ describe(`${ADR_0001_LEASE}`, () => {
     await run;
 
     expect((await jobRow(id)).status).toBe('done');
+  });
+});
+
+describe(`${ADR_0005_STALL}`, () => {
+  const faultTimings = { leaseMs: FAULT_LEASE_MS, heartbeatMs: FAULT_HEARTBEAT_MS };
+
+  it('bounds stalled heartbeat transactions across successive jobs', async () => {
+    let recovered = false;
+    const finish = gate();
+    const faults = heartbeatFaultDb(() => (recovered ? 'pass' : 'hang'));
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          if (!recovered) return aborted(ctx.signal);
+          await finish.opened;
+          await completeJob(ctx);
+        },
+      },
+      { db: faults.db, concurrency: 1, ...faultTimings },
+    );
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        await enqueueJob('process_inbox');
+        expect(await runner.runOnce()).toBe(1);
+      }
+      expect(faults.beats).toHaveLength(2);
+      recovered = true;
+      faults.releaseHangs();
+      await enqueueJob('process_inbox');
+      const run = track(runner.runOnce());
+      await until(() => faults.beats.includes('pass'), 'heartbeat capacity to recover');
+      finish.open();
+      expect(await run).toBe(1);
+    } finally {
+      finish.open();
+      await faultCleanup(runner, faults);
+    }
+  });
+
+  const ALWAYS_FAILING = [
+    {
+      what: 'reject',
+      fault: 'reject',
+      warnMsg: HEARTBEAT_FAILED_MSG,
+      warnFields: { err_name: 'HeartbeatOutageError' },
+    },
+    { what: 'hang', fault: 'hang', warnMsg: HEARTBEAT_TIMED_OUT_MSG, warnFields: {} },
+  ] as const;
+
+  it.each(ALWAYS_FAILING)(
+    'heartbeats that $what every time abort the job before its lease would expire, logged at error with the job id and kind',
+    async ({ fault, warnMsg, warnFields }) => {
+      const id = await enqueueJob('process_inbox');
+      const faults = heartbeatFaultDb(() => fault);
+      let signal: AbortSignal | undefined;
+      let abortedAtMs: number | undefined;
+      // Started before the runner's claim, so the abort time is never understated.
+      const sw = startStopwatch();
+      const runner = runnerWith(
+        {
+          process_inbox: async (ctx) => {
+            signal = ctx.signal;
+            await aborted(ctx.signal);
+            abortedAtMs = sw.elapsedMs();
+          },
+        },
+        { db: faults.db, ...faultTimings },
+      );
+      try {
+        const run = track(runner.runOnce());
+        await until(() => signal !== undefined, 'the handler to start');
+        // Any renewal from here on would move lease_until off its claimed value.
+        clock.advance(MINUTE_MS);
+        await until(
+          () => abortedAtMs !== undefined,
+          'the renewal deadline to abort the job',
+          FAULT_WAIT_MS,
+        );
+        await run;
+      } finally {
+        await faultCleanup(runner, faults);
+      }
+
+      const abortedAt = required(abortedAtMs, 'the abort time');
+      expect(abortedAt).toBeGreaterThanOrEqual(FAULT_RENEW_DEADLINE_MS - TIMER_JITTER_MS);
+      expect(abortedAt).toBeLessThan(FAULT_LEASE_MS);
+      // A retry went out before the deadline; for a hang that proves each beat is bounded.
+      expect(faults.beats.length).toBeGreaterThanOrEqual(2);
+      expect(required(signal, 'the job signal').reason).toMatchObject({
+        message: DEADLINE_ABORT_REASON,
+      });
+      expect(messages(linesFor(id, PINO_ERROR), RENEWAL_DEADLINE_MSG)).toEqual([
+        expect.objectContaining({ level: PINO_ERROR, job_id: id, job_kind: 'process_inbox' }),
+      ]);
+      const warns = messages(linesFor(id, PINO_WARN), warnMsg);
+      expect(warns.length).toBeGreaterThanOrEqual(1);
+      for (const line of warns) expect(line).toMatchObject(warnFields);
+      expect(messages(linesFor(id, PINO_WARN), HEARTBEAT_LOST_MSG)).toEqual([]);
+      expect(await jobRow(id)).toMatchObject({
+        status: 'running',
+        attempts: 1,
+        lease_until: at(T0, FAULT_LEASE_MS),
+      });
+      expect(logs.raw()).not.toContain(HEARTBEAT_OUTAGE_TEXT);
+    },
+  );
+
+  const ONE_FAILURE = [
+    {
+      what: 'a rejected',
+      first: 'reject',
+      warnMsg: HEARTBEAT_FAILED_MSG,
+      warnFields: { err_name: 'HeartbeatOutageError' },
+    },
+    { what: 'a hung', first: 'hang', warnMsg: HEARTBEAT_TIMED_OUT_MSG, warnFields: {} },
+  ] as const;
+
+  it.each(ONE_FAILURE)(
+    '$what heartbeat followed by a success counts as one failure: the job is not aborted and the next beat renews the lease',
+    async ({ first, warnMsg, warnFields }) => {
+      const id = await enqueueJob('process_inbox');
+      const faults = heartbeatFaultDb((i) => (i === 0 ? first : 'pass'));
+      const hold = gate();
+      let signal: AbortSignal | undefined;
+      let abortedWhileHeld: boolean | undefined;
+      const runner = runnerWith(
+        {
+          process_inbox: async (ctx) => {
+            signal = ctx.signal;
+            await hold.opened;
+            await completeJob(ctx);
+          },
+        },
+        { db: faults.db, ...faultTimings },
+      );
+      try {
+        const run = track(runner.runOnce());
+        await until(() => signal !== undefined, 'the handler to start');
+        clock.advance(30_000);
+        const expected = at(clock.now(), FAULT_LEASE_MS).getTime();
+        await until(
+          async () => (await jobRow(id)).lease_until?.getTime() === expected,
+          'a beat after the failure to renew the lease',
+          FAULT_WAIT_MS,
+        );
+        // Runs past the claim-anchored renewal deadline, which only a renewal may push back.
+        await until(
+          () => faults.beats.length >= 4,
+          'beats past the first renewal deadline',
+          FAULT_WAIT_MS,
+        );
+        abortedWhileHeld = required(signal, 'the job signal').aborted;
+        hold.open();
+        await run;
+      } finally {
+        // A failed wait must not leave the handler holding drain for its full timeout.
+        hold.open();
+        await faultCleanup(runner, faults);
+      }
+
+      expect(abortedWhileHeld).toBe(false);
+      expect(faults.beats[0]).toBe(first);
+      expect(messages(linesFor(id, PINO_ERROR), RENEWAL_DEADLINE_MSG)).toEqual([]);
+      expect(messages(linesFor(id, PINO_WARN), warnMsg)).toEqual([
+        expect.objectContaining(warnFields),
+      ]);
+      expect((await jobRow(id)).status).toBe('done');
+    },
+  );
+
+  it('a lease-lost answer that arrives after its beat timed out still aborts the job at once', async () => {
+    const id = await enqueueJob('process_inbox');
+    const faults = heartbeatFaultDb((i) => (i === 0 ? 'late' : 'hang'));
+    let signal: AbortSignal | undefined;
+    let abortedAtMs: number | undefined;
+    const sw = startStopwatch();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          signal = ctx.signal;
+          // The late beat's query runs only after this, so it finds the thief's token.
+          await stealLease(ctx.job.id);
+          await aborted(ctx.signal);
+          abortedAtMs = sw.elapsedMs();
+        },
+      },
+      { db: faults.db, ...faultTimings },
+    );
+    try {
+      const run = track(runner.runOnce());
+      await until(
+        () => abortedAtMs !== undefined,
+        'the late lease-lost answer to abort the job',
+        FAULT_WAIT_MS,
+      );
+      await run;
+    } finally {
+      await faultCleanup(runner, faults);
+    }
+
+    // The bound must not swallow a definite lease-lost answer, or the job runs on until the deadline.
+    expect(required(signal, 'the job signal').reason).toMatchObject({
+      message: LEASE_LOST_ABORT_REASON,
+    });
+    expect(required(abortedAtMs, 'the abort time')).toBeLessThan(FAULT_RENEW_DEADLINE_MS);
+    expect(faults.beats).toEqual(['late', 'hang']);
+    expect(messages(linesFor(id, PINO_WARN), HEARTBEAT_TIMED_OUT_MSG)).toHaveLength(1);
+    expect(messages(linesFor(id, PINO_WARN), HEARTBEAT_LOST_MSG)).toHaveLength(1);
+    expect(messages(linesFor(id, PINO_ERROR), RENEWAL_DEADLINE_MSG)).toEqual([]);
+  });
+
+  it('a clock that throws while a heartbeat is sent counts as a failed beat and the renewal deadline still aborts the job', async () => {
+    const id = await enqueueJob('process_inbox');
+    let clockBroken = false;
+    const breakingClock: Clock = {
+      now: (): Date => {
+        if (clockBroken) throw new ClockOutageError();
+        return clock.now();
+      },
+    };
+    let signal: AbortSignal | undefined;
+    let abortedAtMs: number | undefined;
+    const sw = startStopwatch();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          signal = ctx.signal;
+          // The claim has already read the clock; every beat from here on throws.
+          clockBroken = true;
+          await aborted(ctx.signal);
+          // Only the beats should see the outage, not whatever the runner does after the abort.
+          clockBroken = false;
+          abortedAtMs = sw.elapsedMs();
+        },
+      },
+      { clock: breakingClock, ...faultTimings },
+    );
+    try {
+      const run = track(runner.runOnce());
+      await until(() => signal !== undefined, 'the handler to start');
+      clock.advance(MINUTE_MS);
+      await until(
+        () => abortedAtMs !== undefined,
+        'the renewal deadline to abort the job',
+        FAULT_WAIT_MS,
+      );
+      await run;
+    } finally {
+      clockBroken = false;
+    }
+
+    // A throw inside the beat timer would otherwise be an uncaught exception that kills the worker.
+    const abortedAt = required(abortedAtMs, 'the abort time');
+    expect(abortedAt).toBeGreaterThanOrEqual(FAULT_RENEW_DEADLINE_MS - TIMER_JITTER_MS);
+    expect(abortedAt).toBeLessThan(FAULT_LEASE_MS);
+    const failed = messages(linesFor(id, PINO_WARN), HEARTBEAT_FAILED_MSG);
+    expect(failed.length).toBeGreaterThanOrEqual(2);
+    for (const line of failed) expect(line).toMatchObject({ err_name: 'ClockOutageError' });
+    expect(messages(linesFor(id, PINO_ERROR), RENEWAL_DEADLINE_MSG)).toHaveLength(1);
+    expect(required(signal, 'the job signal').reason).toMatchObject({
+      message: DEADLINE_ABORT_REASON,
+    });
+    expect((await jobRow(id)).lease_until).toEqual(at(T0, FAULT_LEASE_MS));
+  });
+
+  it('a heartbeat blocked by a row lock is cancelled by the database within the per-beat bound', async () => {
+    const id = await enqueueJob('process_inbox');
+    const locked = lockedHeartbeatSampler();
+    let signal: AbortSignal | undefined;
+    let abortedAtMs: number | undefined;
+    const sw = startStopwatch();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          signal = ctx.signal;
+          await aborted(ctx.signal);
+          abortedAtMs = sw.elapsedMs();
+        },
+      },
+      faultTimings,
+    );
+    const locker = await tdb.pool.connect();
+    let waitingAfterAbort: number | undefined;
+    try {
+      const run = track(runner.runOnce());
+      await until(() => signal !== undefined, 'the handler to start');
+      // Taken after the claim committed, so only the heartbeats queue behind it.
+      await locker.query('BEGIN');
+      await locker.query('SELECT id FROM jobs WHERE id = $1 FOR UPDATE', [id]);
+      await until(
+        async () => (await locked.sample()) > 0,
+        'a heartbeat to wait on the row lock',
+        FAULT_WAIT_MS,
+      );
+      await until(
+        async () => {
+          await locked.sample();
+          return abortedAtMs !== undefined;
+        },
+        'the renewal deadline to abort the job',
+        FAULT_WAIT_MS,
+      );
+      // A beat sent just before the abort is cancelled within one bound of it; the lock is still held.
+      await until(
+        async () => (await locked.sample()) === 0,
+        'blocked heartbeats to be cancelled while the lock is held',
+        FAULT_BEAT_BOUND_MS + DB_CANCEL_MARGIN_MS,
+      );
+      waitingAfterAbort = await locked.sample();
+      await run;
+    } finally {
+      try {
+        await locker.query('ROLLBACK');
+      } finally {
+        locker.release();
+      }
+    }
+
+    expect(waitingAfterAbort).toBe(0);
+    expect(locked.longestWaitMs()).toBeLessThan(FAULT_BEAT_BOUND_MS + DB_CANCEL_MARGIN_MS);
+    expect(required(signal, 'the job signal').reason).toMatchObject({
+      message: DEADLINE_ABORT_REASON,
+    });
+    const failed = messages(linesFor(id, PINO_WARN), HEARTBEAT_FAILED_MSG);
+    expect(failed.length).toBeGreaterThanOrEqual(1);
+    for (const line of failed) expect(line).toMatchObject({ err_name: PG_ERROR_NAME });
   });
 });
 
@@ -664,10 +1160,22 @@ describe(`${ADR_0004_CONCURRENCY}`, () => {
     { what: 'wallCapMs 0', patch: { wallCapMs: 0 } },
     { what: 'a NaN wallCapMs', patch: { wallCapMs: Number.NaN } },
     { what: 'pollMaxMs below pollMinMs', patch: { pollMinMs: 100, pollMaxMs: 50 } },
+    { what: 'heartbeatMs equal to leaseMs', patch: { leaseMs: 1_000, heartbeatMs: 1_000 } },
+    // leaseMs must exceed 2.5 x heartbeatMs: two beats plus a half-beat retry bound.
+    {
+      what: 'a lease with no room for a heartbeat and a retry before the renewal deadline',
+      patch: { leaseMs: 1_000, heartbeatMs: 400 },
+    },
   ];
 
   it.each(INVALID_DEPS)('createRunner rejects $what with a RangeError', ({ patch }) => {
     expect(() => runnerWith({ process_inbox: completing }, patch)).toThrow(RangeError);
+  });
+
+  it('createRunner accepts a lease just above two heartbeats plus a retry', () => {
+    expect(() =>
+      runnerWith({ process_inbox: completing }, { leaseMs: 1_001, heartbeatMs: 400 }),
+    ).not.toThrow();
   });
 });
 
@@ -985,6 +1493,107 @@ describe(`${ADR_0001_FAIL}`, () => {
     expect(logs.raw()).not.toContain(valueSentinel);
   });
 
+  // runOnce counts the failed job as run; the loop proves itself by running a later job instead.
+  it.each([
+    { mode: 'runOnce', ranInBatch: 1 },
+    { mode: 'start', ranInBatch: undefined },
+  ] as const)(
+    'a handler that rejects with a null-prototype object is failed with a string message and the runner keeps going ($mode)',
+    async ({ mode, ranInBatch: expectedRanInBatch }) => {
+      const id = await enqueueJob('process_inbox');
+      // String() throws on it: no toString and no Symbol.toPrimitive.
+      const unprintable: unknown = Object.create(null);
+      const runner = runnerWith({
+        process_inbox: () => Promise.reject(unprintable),
+        wait_timeout: completing,
+      });
+
+      let ranInBatch: number | undefined;
+      if (mode === 'runOnce') {
+        ranInBatch = await runner.runOnce();
+      } else {
+        runner.start();
+        await until(async () => (await jobRow(id)).last_error !== null, 'the job to be failed');
+        const laterId = await enqueueJob('wait_timeout');
+        await until(async () => (await jobRow(laterId)).status === 'done', 'a later job to run');
+      }
+
+      expect(ranInBatch).toBe(expectedRanInBatch);
+      const row = await jobRow(id);
+      expect(row).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        lease_token: null,
+        lease_until: null,
+      });
+      expect(row.last_error).toBe('object: [unprintable]');
+      expect(messages(linesFor(id, PINO_ERROR), HANDLER_THREW_MSG)).toEqual([
+        expect.objectContaining({ job_kind: 'process_inbox', err_name: 'object' }),
+      ]);
+    },
+  );
+
+  it.each([
+    { field: 'message', errName: 'UnreadableFieldError' },
+    { field: 'name', errName: UNKNOWN_ERROR_NAME },
+  ] as const)(
+    'a handler that rejects with an Error whose $field cannot be read is failed with a string message',
+    async ({ field, errName }) => {
+      const id = await enqueueJob('process_inbox');
+      const runner = runnerWith({ process_inbox: () => Promise.reject(unreadableError(field)) });
+
+      expect(await runner.runOnce()).toBe(1);
+
+      expect(await jobRow(id)).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        last_error: UNPRINTABLE_FAILURE,
+        lease_token: null,
+        lease_until: null,
+      });
+      expect(messages(linesFor(id, PINO_ERROR), HANDLER_THREW_MSG)).toEqual([
+        expect.objectContaining({ job_kind: 'process_inbox', err_name: errName }),
+      ]);
+    },
+  );
+
+  it('a dispatch that rejects outside every handler is logged at error with its error name and the poll loop keeps claiming', async () => {
+    // A logger that throws stands for a bug outside the handler's try; the loop must survive it.
+    logs = capture({
+      hooks: {
+        logMethod(args, method, level) {
+          if (level === PINO_WARN) throw new LogSinkError();
+          Reflect.apply(method, this, args);
+        },
+      },
+    });
+    // An unknown payload_v takes the release path, whose warn line now throws.
+    const seededId = await seedRaw({
+      kind: 'process_inbox',
+      payloadV: 7,
+      payload: { envelope: { accountId: ACCT_A }, body: { inboxEventId: 'ev-1' } },
+    });
+    const runner = runnerWith({ process_inbox: completing }, { log: logs.logger });
+
+    runner.start();
+    await until(
+      () => messages(linesFor(seededId, PINO_ERROR), DISPATCH_REJECTED_MSG).length > 0,
+      'the rejected dispatch to be logged',
+    );
+    const validId = await enqueueJob('process_inbox');
+    await until(async () => (await jobRow(validId)).status === 'done', 'a later job to run');
+
+    expect(messages(linesFor(seededId, PINO_ERROR), DISPATCH_REJECTED_MSG)).toEqual([
+      expect.objectContaining({
+        level: PINO_ERROR,
+        job_id: seededId,
+        job_kind: 'process_inbox',
+        err_name: 'LogSinkError',
+      }),
+    ]);
+    expect((await jobRow(seededId)).status).toBe('running');
+  });
+
   it('fail rejecting for a hookless send kind at max_attempts is logged at error; the job stays running and other jobs keep running', async () => {
     const max = KIND_SPECS.send_retry_prompt.maxAttempts;
     const sendId = await enqueueJob('send_retry_prompt', {
@@ -1172,7 +1781,8 @@ describe(`${ADR_0001_DEAD_LINE}`, () => {
 });
 
 describe(`${ADR_0001_UNKNOWN}`, () => {
-  // An unknown kind cannot be stored (jobs_kind_check); a kind with no handler is its runtime twin.
+  // A kind with no handler is the runtime twin of an unknown kind; the unknown kind itself is
+  // covered below with test-only DDL.
   const RELEASE_CASES: Array<{ what: string; kind: JobKind; payloadV: number; body: unknown }> = [
     {
       what: 'a payload_v with no schema',
@@ -1224,6 +1834,71 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
       expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
     },
   );
+
+  // Read from the catalog, so the migration stays the single source of the kind list.
+  async function kindCheckDef(): Promise<string> {
+    const { rows } = await sql<{
+      def: string;
+    }>`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'jobs_kind_check' AND conrelid = 'jobs'::regclass`.execute(
+      tdb.sql,
+    );
+    return required(rows[0], 'the jobs_kind_check definition').def;
+  }
+
+  it('an unknown kind is released with +5 min, logged at warn with reason unknown_kind, not dead, and never reaches a handler', async () => {
+    const original = await kindCheckDef();
+    const id = await seedRaw({
+      kind: 'process_inbox',
+      payloadV: 1,
+      payload: { envelope: { accountId: ACCT_A }, body: V1_FIXTURES.process_inbox },
+    });
+    // Test-only DDL: the check stands in for a kind a newer or older release wrote.
+    await sql`ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check`.execute(tdb.sql);
+    try {
+      await sql`UPDATE jobs SET kind = ${UNKNOWN_KIND} WHERE id = ${id}`.execute(tdb.sql);
+      const deadBefore = await deadCount(UNKNOWN_KIND, UNKNOWN_PAYLOAD_V);
+      const seen: string[] = [];
+      const recording: JobHandler = async (ctx) => {
+        seen.push(ctx.job.id);
+        await completeJob(ctx);
+      };
+      // Every known kind has a handler, so no_handler cannot be the release reason.
+      const handlers: RunnerDeps['handlers'] = {};
+      for (const kind of JOB_KINDS) handlers[kind] = recording;
+      const runner = runnerWith(handlers);
+
+      expect(await runner.runOnce()).toBe(0);
+
+      expect(seen).toEqual([]);
+      expect(await jobRow(id)).toMatchObject({
+        kind: UNKNOWN_KIND,
+        status: 'queued',
+        attempts: 0,
+        run_at: at(T0, RELEASE_DELAY_MS),
+        first_released_at: T0,
+        lease_token: null,
+        lease_until: null,
+      });
+      expect(linesFor(id, PINO_WARN)).toContainEqual(
+        expect.objectContaining({ job_kind: UNKNOWN_KIND, reason: 'unknown_kind' }),
+      );
+      expect(deadLines(id)).toEqual([]);
+      expect(await deadCount(UNKNOWN_KIND, UNKNOWN_PAYLOAD_V)).toBe(deadBefore);
+    } finally {
+      try {
+        await tdb.sql
+          .deleteFrom('jobs')
+          .where('kind', 'not in', [...JOB_KINDS])
+          .execute();
+      } finally {
+        await sql`ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check ${sql.raw(original)}`.execute(
+          tdb.sql,
+        );
+      }
+    }
+
+    expect(await kindCheckDef()).toBe(original);
+  });
 
   it('released again more than 24 h after the first release, the job goes dead with unknown_payload_v, logs one dead line and shows in listDead', async () => {
     const id = await seedRaw({

@@ -1,6 +1,6 @@
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import type { Logger } from 'pino';
-import { startStopwatch, type Clock } from '#clock/clock';
+import { startStopwatch, type Clock, type Stopwatch } from '#clock/clock';
 import { withTx, type Db, type Tx } from '#db/connection';
 import { runWithLogContext, type LogFields } from '#shared/log-context';
 import { metrics } from '#shared/metrics';
@@ -61,6 +61,11 @@ function assertTimerMs(name: string, value: number): void {
   }
 }
 
+// Half the interval, so one retry of a failed or stalled beat fits before the renewal deadline.
+function heartbeatRetryMs(heartbeatMs: number): number {
+  return Math.max(1, Math.floor(heartbeatMs / 2));
+}
+
 function assertDeps(deps: RunnerDeps): void {
   if (!Number.isSafeInteger(deps.concurrency) || deps.concurrency < 1) {
     throw new RangeError(
@@ -75,10 +80,12 @@ function assertDeps(deps: RunnerDeps): void {
       `createRunner: pollMaxMs ${String(deps.pollMaxMs)} is below pollMinMs ${String(deps.pollMinMs)}`,
     );
   }
-  // A heartbeat slower than the lease cannot keep the lease alive.
-  if (deps.heartbeatMs >= deps.leaseMs) {
+  // The renewal deadline (leaseMs - heartbeatMs) must leave room for a heartbeat and one retry.
+  const retryMs = heartbeatRetryMs(deps.heartbeatMs);
+  const minLeaseMs = 2 * deps.heartbeatMs + retryMs;
+  if (deps.leaseMs <= minLeaseMs) {
     throw new RangeError(
-      `createRunner: heartbeatMs ${String(deps.heartbeatMs)} must be below leaseMs ${String(deps.leaseMs)}`,
+      `createRunner: leaseMs ${String(deps.leaseMs)} must exceed 2 * heartbeatMs ${String(deps.heartbeatMs)} + ${String(retryMs)} (${String(minLeaseMs)}) so a heartbeat and a retry fit before the renewal deadline`,
     );
   }
 }
@@ -87,15 +94,29 @@ function isJobKind(kind: string): kind is JobKind {
   return Object.hasOwn(KIND_SPECS, kind);
 }
 
+// Called from catch blocks, so a throwing or non-string name must not escape them.
 function errorName(err: unknown): string {
-  return err instanceof Error ? err.name : typeof err;
+  try {
+    if (!(err instanceof Error)) return typeof err;
+    const name: unknown = err.name;
+    return typeof name === 'string' ? name : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+// Null prototypes, throwing toString or name/message getters break the text; the job must still be failed.
+function describeFailure(err: unknown): string {
+  try {
+    return err instanceof Error ? `${err.name}: ${err.message}` : `${typeof err}: ${String(err)}`;
+  } catch {
+    return `${typeof err}: [unprintable]`;
+  }
 }
 
 // Stored in jobs.last_error only; it can echo payload or platform text, so it is never logged.
 function failureMessage(err: unknown): string {
-  const text =
-    err instanceof Error ? `${err.name}: ${err.message}` : `${typeof err}: ${String(err)}`;
-  return text.slice(0, LAST_ERROR_MAX);
+  return describeFailure(err).slice(0, LAST_ERROR_MAX);
 }
 
 function jobLogFields(job: ClaimedJob): { job_id: string; job_kind: string } {
@@ -113,6 +134,8 @@ export function createRunner(deps: RunnerDeps): Runner {
   assertDeps(deps);
   const { db, clock, log, handlers, concurrency, leaseMs, heartbeatMs, wallCapMs } = deps;
   const { pollMinMs, pollMaxMs } = deps;
+  const renewDeadlineMs = leaseMs - heartbeatMs;
+  const retryMs = heartbeatRetryMs(heartbeatMs);
 
   const inFlight = new Set<Promise<boolean>>();
   const claimsInFlight = new Set<Promise<unknown>>();
@@ -120,6 +143,8 @@ export function createRunner(deps: RunnerDeps): Runner {
   const stopping = new AbortController();
   let loop: Promise<void> | undefined;
   let wakeLoop: (() => void) | undefined;
+  // Keep timed-out transactions bounded even if pool checkout or COMMIT never returns.
+  let pendingHeartbeats = 0;
 
   function notifyLoop(): void {
     const wake = wakeLoop;
@@ -136,12 +161,13 @@ export function createRunner(deps: RunnerDeps): Runner {
     }
   }
 
-  async function timedClaim(limit: number): Promise<ClaimedJob[]> {
+  // claimedAt starts before the now that set lease_until, so it is a safe first renewal anchor.
+  async function timedClaim(limit: number): Promise<{ jobs: ClaimedJob[]; claimedAt: Stopwatch }> {
     const sw = startStopwatch();
     const pending = claim(db, { now: clock.now(), limit, leaseMs, log });
     claimsInFlight.add(pending);
     try {
-      return await pending;
+      return { jobs: await pending, claimedAt: sw };
     } finally {
       claimsInFlight.delete(pending);
       metrics.jobsClaimSeconds.observe(sw.elapsedMs() / 1_000);
@@ -211,15 +237,25 @@ export function createRunner(deps: RunnerDeps): Runner {
     );
   }
 
-  async function runJob(job: ClaimedJob, handler: JobHandler, body: unknown): Promise<void> {
+  async function runJob(
+    job: ClaimedJob,
+    handler: JobHandler,
+    body: unknown,
+    claimedAt: Stopwatch,
+  ): Promise<void> {
     const lease: JobLease = { id: job.id, leaseToken: job.leaseToken };
     const controller = new AbortController();
     let beatTimer: NodeJS.Timeout | undefined;
+    let deadlineTimer: NodeJS.Timeout | undefined;
     let beating = true;
+    let latestBeat = 0;
+    // Starts before the now that set lease_until, so the time left is never overstated.
+    let renewedAt = claimedAt;
 
     const stopBeats = (): void => {
       beating = false;
       clearTimeout(beatTimer);
+      clearTimeout(deadlineTimer);
     };
     // An aborted job stops heartbeating, so its lease runs out and another worker reclaims it.
     const abort = (reason: string): void => {
@@ -229,27 +265,70 @@ export function createRunner(deps: RunnerDeps): Runner {
     const abortForDrain = (): void => abort('worker draining');
     aborters.add(abortForDrain);
 
-    const beat = async (): Promise<void> => {
-      try {
-        const held = await heartbeat(db, lease, { now: clock.now(), leaseMs });
-        if (!beating) return;
-        if (!held) {
-          log.warn(jobLogFields(job), 'heartbeat found the job no longer held; aborting it');
-          abort('heartbeat lost the lease');
-          return;
-        }
-      } catch (err) {
-        if (!beating) return;
-        log.warn({ ...jobLogFields(job), err_name: errorName(err) }, 'heartbeat failed');
+    const armDeadline = (): void => {
+      clearTimeout(deadlineTimer);
+      // Rounded up: a timer that fires early would abort before the deadline has passed.
+      const leftMs = Math.max(0, Math.ceil(renewDeadlineMs - renewedAt.elapsedMs()));
+      deadlineTimer = setTimeout(() => {
+        log.error(
+          { ...jobLogFields(job), renew_deadline_ms: renewDeadlineMs },
+          'lease renewal deadline passed; aborting the job',
+        );
+        abort('lease renewal deadline');
+      }, leftMs);
+    };
+    const scheduleBeat = (ms: number): void => {
+      clearTimeout(beatTimer);
+      beatTimer = setTimeout(beat, ms);
+    };
+    const beat = (): void => {
+      if (pendingHeartbeats >= 2 * concurrency) {
+        log.warn(jobLogFields(job), 'heartbeat capacity exhausted; retrying');
+        scheduleBeat(retryMs);
+        return;
       }
-      scheduleBeat();
-    };
-    const scheduleBeat = (): void => {
+      const seq = ++latestBeat;
+      const sw = startStopwatch();
+      pendingHeartbeats += 1;
+      // A synchronous throw (clock, argument checks) becomes a rejection, i.e. a failed beat.
+      // The server bounds the UPDATE; the capacity limit also covers checkout and commit stalls.
+      const call = (async () =>
+        withTx(db, (tx) => heartbeat(tx, lease, { now: clock.now(), leaseMs }), {
+          statementTimeoutMs: retryMs,
+        }))();
+      // Still pending at retryMs, the call counts as failed and the next beat goes out.
       beatTimer = setTimeout(() => {
-        void beat();
-      }, heartbeatMs);
+        log.warn({ ...jobLogFields(job), timeout_ms: retryMs }, 'heartbeat timed out; retrying');
+        beat();
+      }, retryMs);
+      void call.then(
+        (held) => {
+          pendingHeartbeats -= 1;
+          if (!beating) return;
+          // Applied even after the bound fired: a definite lease-lost answer must never be dropped.
+          if (!held) {
+            log.warn(jobLogFields(job), 'heartbeat found the job no longer held; aborting it');
+            abort('heartbeat lost the lease');
+            return;
+          }
+          // heartbeat never moves lease_until back, so a later-started success is a safe anchor.
+          if (sw.elapsedMs() < renewedAt.elapsedMs()) {
+            renewedAt = sw;
+            armDeadline();
+          }
+          // Counted from the beat's start, so a slow success does not eat the retry window.
+          if (seq === latestBeat) scheduleBeat(Math.max(0, heartbeatMs - sw.elapsedMs()));
+        },
+        (err: unknown) => {
+          pendingHeartbeats -= 1;
+          if (!beating) return;
+          log.warn({ ...jobLogFields(job), err_name: errorName(err) }, 'heartbeat failed');
+          if (seq === latestBeat) scheduleBeat(retryMs);
+        },
+      );
     };
-    scheduleBeat();
+    armDeadline();
+    scheduleBeat(heartbeatMs);
     const wallCapTimer = setTimeout(() => {
       log.warn({ ...jobLogFields(job), wall_cap_ms: wallCapMs }, 'job hit its wall-time cap');
       abort('wall-time cap');
@@ -275,10 +354,10 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   // Resolves true when a handler ran (even if it threw), false when the job was released.
-  function dispatch(job: ClaimedJob): Promise<boolean> {
+  function dispatch(job: ClaimedJob, claimedAt: Stopwatch): Promise<boolean> {
     const d = classify(job);
     const work = d.run
-      ? runJob(job, d.handler, d.body).then(() => true)
+      ? runJob(job, d.handler, d.body, claimedAt).then(() => true)
       : releaseJob(job, d.reason).then(() => false);
     const tracked = work.finally(() => {
       inFlight.delete(tracked);
@@ -302,21 +381,30 @@ export function createRunner(deps: RunnerDeps): Runner {
         });
         continue;
       }
-      let jobs: ClaimedJob[];
+      let claimed: { jobs: ClaimedJob[]; claimedAt: Stopwatch };
       try {
-        jobs = await timedClaim(free);
+        claimed = await timedClaim(free);
       } catch (err) {
         // Pino would serialize the message; the name is enough to tell an outage from a bug.
         log.error({ err_name: errorName(err) }, 'claim failed; backing off');
         await backOff();
         continue;
       }
+      const { jobs, claimedAt } = claimed;
       if (jobs.length === 0) {
         await backOff();
         continue;
       }
       idleMs = pollMinMs;
-      for (const job of jobs) void dispatch(job);
+      for (const job of jobs) {
+        // Last resort: runJob and releaseJob handle their own errors, so only a bug lands here.
+        void dispatch(job, claimedAt).catch((err: unknown) => {
+          log.error(
+            { ...jobLogFields(job), err_name: errorName(err) },
+            'job dispatch rejected; the job is reclaimed after its lease',
+          );
+        });
+      }
     }
   }
 
@@ -372,8 +460,8 @@ export function createRunner(deps: RunnerDeps): Runner {
       if (stopping.signal.aborted) return 0;
       const free = concurrency - inFlight.size;
       if (free <= 0) return 0;
-      const jobs = await timedClaim(free);
-      const ran = await Promise.all(jobs.map(dispatch));
+      const { jobs, claimedAt } = await timedClaim(free);
+      const ran = await Promise.all(jobs.map((job) => dispatch(job, claimedAt)));
       return ran.filter(Boolean).length;
     },
   };

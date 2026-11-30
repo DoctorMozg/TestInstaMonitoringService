@@ -536,6 +536,23 @@ describe(`${ADR_0001_HEARTBEAT}`, () => {
     });
   });
 
+  it('a heartbeat with an earlier now leaves lease_until unchanged and returns true', async () => {
+    const id = await enqueueJob('process_inbox');
+    const job = await claimJob(id);
+    clock.advance(20_000);
+    expect(await heartbeat(tdb.db, leaseOf(job), { now: clock.now(), leaseMs: LEASE_MS })).toBe(
+      true,
+    );
+    const after = await jobRow(id);
+    expect(after.lease_until).toEqual(at(T0, 20_000 + LEASE_MS));
+
+    // Overlapping beats can commit out of order; an older one must not shorten the lease.
+    expect(await heartbeat(tdb.db, leaseOf(job), { now: at(T0, 10_000), leaseMs: LEASE_MS })).toBe(
+      true,
+    );
+    expect(await jobRow(id)).toStrictEqual(after);
+  });
+
   it('a heartbeat with a stale token returns false and leaves the row alone', async () => {
     const { id, stale } = await staleAndCurrent('process_inbox');
     const before = await jobRow(id);
