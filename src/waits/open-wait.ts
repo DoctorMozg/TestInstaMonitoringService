@@ -2,14 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { Tx } from '#db/connection';
 import type { PromptKind } from '#db/enums';
-import { endRun, setRunContact, type RunRecord } from '#db/runs';
+import { endRun, getRun, setRunContact, type RunRecord } from '#db/runs';
 import { countQueued, findOpenWait, insertWait, type WaitRecord } from '#db/waits';
 import { enqueue } from '#jobs/enqueue';
 import { promptKey } from '#jobs/kinds';
 import type { PostCommit } from '#shared/post-commit';
 import { lockAuthorKey } from './user-lock.ts';
 
-type OpenOrQueueResult = { outcome: 'opened' | 'queued' | 'queue_full'; wait: WaitRecord };
+type OpenOrQueueResult =
+  | { outcome: 'opened' | 'queued' | 'queue_full'; wait: WaitRecord }
+  | { outcome: 'run_moved'; wait: null };
 
 function validate(p: { stepId: string; now: Date; queueCap: number }): void {
   if (typeof p.stepId !== 'string' || p.stepId === '') {
@@ -27,7 +29,7 @@ function validate(p: { stepId: string; now: Date; queueCap: number }): void {
   }
 }
 
-// The caller completes the step job; the run stays on its step unless the queue overflows.
+// The caller completes the step job, even on run_moved; pass the run as read in this transaction.
 // Logs go through post so a restarted or rolled-back attempt never reports a transition.
 export async function openOrQueueWait(
   tx: Tx,
@@ -48,6 +50,24 @@ export async function openOrQueueWait(
     accountId: run.accountId,
     fromId: run.triggerAuthorId,
   });
+  // Re-read under the lock: catches writers that take the same lock, like cancel_runs (ADR-0003).
+  // It does not fence writers that skip the lock; only the overflow CAS below does.
+  const current = await getRun(tx, run.id);
+  if (current === null) throw new Error(`openOrQueueWait: no run with id ${run.id}`);
+  if (current.status !== 'active' || current.version !== run.version) {
+    post.add(() =>
+      log.info(
+        {
+          runId: run.id,
+          expectedVersion: run.version,
+          version: current.version,
+          status: current.status,
+        },
+        'wait not opened: run moved',
+      ),
+    );
+    return { outcome: 'run_moved', wait: null };
+  }
   // A run created before a rebind must never send to a stale id (ADR-0002).
   await setRunContact(tx, run.id, key.igsid);
   const base = { id: randomUUID(), runId: run.id, stepId, key, promptKind, now };
@@ -74,8 +94,7 @@ export async function openOrQueueWait(
     return { outcome: 'queued', wait };
   }
 
-  const wait = await insertWait(tx, { ...base, status: 'expired', endReason: 'queue_full' });
-  // v1 onTimeout is always `end` (ADR-0004), so an overflow ends the run instead of branching.
+  // v1 onTimeout is always `end` (ADR-0004). Ending first means a lost CAS leaves no expired wait.
   const ended = await endRun(tx, {
     id: run.id,
     expectedVersion: run.version,
@@ -86,14 +105,15 @@ export async function openOrQueueWait(
   if (ended === null) {
     post.add(() =>
       log.warn(
-        { runId: run.id, waitId: wait.id, expectedVersion: run.version },
-        'queue_full: run moved concurrently, end skipped',
+        { runId: run.id, expectedVersion: run.version, queueCap },
+        'wait not opened: run moved after re-read',
       ),
     );
-  } else {
-    post.add(() =>
-      log.info({ runId: run.id, waitId: wait.id, queueCap }, 'wait queue full, run ended'),
-    );
+    return { outcome: 'run_moved', wait: null };
   }
+  const wait = await insertWait(tx, { ...base, status: 'expired', endReason: 'queue_full' });
+  post.add(() =>
+    log.info({ runId: run.id, waitId: wait.id, queueCap }, 'wait queue full, run ended'),
+  );
   return { outcome: 'queue_full', wait };
 }
