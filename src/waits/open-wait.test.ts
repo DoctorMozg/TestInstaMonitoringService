@@ -10,8 +10,8 @@ import { pgErrorCode, sqlOf, withTx, type Tx } from '#db/connection';
 import { insertAlias } from '#db/contacts';
 import type { PromptKind } from '#db/enums';
 import { lockUserKey, type UserKey } from '#db/locks';
-import { getRun, insertRun, type RunRecord } from '#db/runs';
-import { closeWaitCas, countQueued, getWait, rekeyWaits } from '#db/waits';
+import { advanceRun, endRun, getRun, insertRun, type RunRecord } from '#db/runs';
+import { closeWaitCas, countQueued, getWait, rekeyWaits, type WaitRecord } from '#db/waits';
 import { PostCommit } from '#shared/post-commit';
 import { openOrQueueWait } from './open-wait.ts';
 import {
@@ -32,6 +32,10 @@ const ADR_0002_LOCK =
   'ADR-0002: "The per-user advisory lock `pg_advisory_xact_lock(hash(platform, account, key))` is taken on the resolved key. Inbound DMs lock `sender.id`."';
 const ADR_0002_RESTART =
   'ADR-0002: "Every path that opens, queues, closes or promotes a wait takes the lock of the key, then re-reads the alias (or the wait\'s key) and, if it changed, restarts the transaction."';
+const ADR_0003_CANCEL =
+  'ADR-0003: "take that user\'s lock, cancel that key\'s `open` and `queued` waits of runs on this version and those runs" ... Confirmation: "A\'s run is `cancelled` and no further DM goes out for it."';
+const ADR_0001_CAS =
+  'ADR-0001: "0 rows means another worker moved the run and the step is a no-op."';
 
 const T0 = new Date('2026-01-01T00:00:00.000Z');
 const MINUTE_MS = 60_000;
@@ -133,12 +137,17 @@ function waitInput(
   return { run, stepId: STEP, promptKind, now, queueCap, post: new PostCommit(), log };
 }
 
-function openWait(
+type WaitResult = Extract<Awaited<ReturnType<typeof openOrQueueWait>>, { wait: WaitRecord }>;
+
+// Every caller expects a wait row; a run_moved here is a test failure, not a branch.
+async function openWait(
   run: RunRecord,
   now: Date,
   opts: { queueCap?: number; promptKind?: PromptKind } = {},
-): ReturnType<typeof openOrQueueWait> {
-  return inTx((tx) => openOrQueueWait(tx, waitInput(run, now, opts)));
+): Promise<WaitResult> {
+  const result = await inTx((tx) => openOrQueueWait(tx, waitInput(run, now, opts)));
+  if (result.wait === null) throw new Error(`expected a wait, got outcome ${result.outcome}`);
+  return result;
 }
 
 async function addAlias(commentAuthorId: string, igsid: string): Promise<void> {
@@ -169,7 +178,13 @@ function allJobs(): Promise<
   return tdb.sql
     .selectFrom('jobs')
     .select(['kind', 'dedupe_key', 'account_id', 'run_at', 'payload'])
+    .orderBy('created_at')
+    .orderBy('dedupe_key')
     .execute();
+}
+
+async function waitsOfRun(runId: string): Promise<{ id: string; status: string }[]> {
+  return tdb.sql.selectFrom('waits').select(['id', 'status']).where('run_id', '=', runId).execute();
 }
 
 async function backendPid(tx: Tx): Promise<number> {
@@ -189,6 +204,81 @@ async function probeKeyLock(key: UserKey): Promise<'free' | 'held'> {
     if (pgErrorCode(err) === '55P03') return 'held';
     throw err;
   }
+}
+
+// Polls from a third connection; fails instead of hanging when A never blocks behind B.
+async function waitUntilBlockedBy(
+  pid: number,
+  blockerPid: number,
+  isSettled: () => boolean,
+): Promise<void> {
+  const signal = AbortSignal.timeout(BLOCK_DEADLINE_MS);
+  for (;;) {
+    if (isSettled()) throw new Error(`backend ${String(pid)} finished without blocking on B`);
+    const { rows } = await sql<{
+      pids: number[];
+    }>`SELECT pg_blocking_pids(${pid}) AS pids`.execute(tdb.sql);
+    if ((rows[0]?.pids ?? []).includes(blockerPid)) return;
+    if (signal.aborted) {
+      throw new Error(
+        `backend ${String(pid)} was not blocked by ${String(blockerPid)} within ${String(BLOCK_DEADLINE_MS)} ms`,
+      );
+    }
+    await delay(POLL_INTERVAL_MS);
+  }
+}
+
+// B takes a lock and makes an uncommitted write; A, under withRestart, must block behind B.
+async function raceBehindB<TResult>(
+  holdB: (tx: Tx) => Promise<void>,
+  attemptA: (tx: Tx) => Promise<TResult>,
+): Promise<{ result: TResult; attempts: number; thrown: unknown[] }> {
+  const bPid = Promise.withResolvers<number>();
+  const releaseB = Promise.withResolvers<void>();
+  const b = inTx(async (tx) => {
+    await holdB(tx);
+    bPid.resolve(await backendPid(tx));
+    await releaseB.promise;
+  });
+  // B cannot finish before reporting its pid (it waits on releaseB), so only its failure matters.
+  void b.catch((err: unknown) => {
+    bPid.reject(err);
+  });
+  const blocker = await bPid.promise;
+
+  const aPid = Promise.withResolvers<number>();
+  const thrown: unknown[] = [];
+  let attempts = 0;
+  let aSettled = false;
+  const a = withRestart(tdb.db, async (tx) => {
+    attempts += 1;
+    if (attempts === 1) aPid.resolve(await backendPid(tx));
+    try {
+      return await attemptA(tx);
+    } catch (err) {
+      thrown.push(err);
+      throw err;
+    }
+  });
+  void a.then(
+    () => {
+      aSettled = true;
+    },
+    (err: unknown) => {
+      aSettled = true;
+      aPid.reject(err);
+    },
+  );
+
+  try {
+    await waitUntilBlockedBy(await aPid.promise, blocker, () => aSettled);
+  } finally {
+    releaseB.resolve();
+    // Settles both even when the poll threw, so no rejection goes unhandled.
+    await Promise.allSettled([a, b]);
+  }
+  await b;
+  return { result: await a, attempts, thrown };
 }
 
 describe(`${ADR_0002_OPENING}`, () => {
@@ -371,25 +461,137 @@ describe(`${ADR_0002_QUEUE_FULL}`, () => {
     expect(prompts).toMatchObject([{ kind: 'send_prompt', account_id: ACCT, run_at: now }]);
   });
 
-  it('a lost CAS when ending the overflow run is a no-op: queue_full is still returned and the run stays active', async () => {
-    await openWait(await seedRun(), tick());
+  it("a lost CAS when ending the overflow run records nothing: run_moved, no expired wait, the run stays active at the other writer's version", async () => {
+    const opened = await openWait(await seedRun(), tick());
     for (let i = 0; i < QUEUE_CAP; i++) {
       expect((await openWait(await seedRun(), tick())).outcome).toBe('queued');
     }
     const overflow = await seedRun();
-    // A version ahead of the stored one simulates another writer having moved the run first.
-    const stale = { ...overflow, version: overflow.version + 7 };
+    const now = tick();
 
-    const { outcome, wait } = await openWait(stale, tick());
+    // B holds no user lock, only the row lock of its uncommitted CAS: A's re-read passes, then its
+    // first write to the run blocks, so A's own CAS runs against B's committed version.
+    const { result, attempts, thrown } = await raceBehindB(
+      async (tx) => {
+        required(
+          await advanceRun(tx, {
+            id: overflow.id,
+            expectedVersion: overflow.version,
+            nextCursor: overflow.cursor + 1,
+          }),
+          'the other writer CAS',
+        );
+      },
+      (tx) => openOrQueueWait(tx, waitInput(overflow, now)),
+    );
 
-    expect(outcome).toBe('queue_full');
-    expect(wait).toMatchObject({ runId: overflow.id, status: 'expired', endReason: 'queue_full' });
+    expect(result).toEqual({ outcome: 'run_moved', wait: null });
+    expect(attempts).toBe(1);
+    expect(thrown).toEqual([]);
+    expect(await waitsOfRun(overflow.id)).toEqual([]);
+    expect(await inTx((tx) => countQueued(tx, KEY))).toBe(QUEUE_CAP);
+    expect((await allJobs()).map((j) => j.dedupe_key)).toEqual([`prompt:${opened.wait.id}`]);
     expect(await readRun(overflow.id)).toMatchObject({
       status: 'active',
       endReason: null,
       endedAt: null,
-      version: overflow.version,
+      version: overflow.version + 1,
     });
+  });
+});
+
+describe(`${ADR_0003_CANCEL}`, () => {
+  it('a run cancelled under the user lock while openOrQueueWait waits on it opens nothing: run_moved, no wait, no send_prompt', async () => {
+    const run = await seedRun(AUTHOR, 'pre-lock-contact');
+    const now = tick();
+
+    // B plays cancel_runs: it cancels the run under KEY's lock, and A, holding the pre-cancel run, blocks.
+    const { result, attempts, thrown } = await raceBehindB(
+      async (tx) => {
+        await lockUserKey(tx, KEY);
+        required(
+          await endRun(tx, {
+            id: run.id,
+            expectedVersion: run.version,
+            status: 'cancelled',
+            endReason: 'cancelled',
+            now,
+          }),
+          'the cancel CAS',
+        );
+      },
+      (tx) => openOrQueueWait(tx, waitInput(run, now)),
+    );
+
+    expect(result).toEqual({ outcome: 'run_moved', wait: null });
+    expect(attempts).toBe(1);
+    expect(thrown).toEqual([]);
+    expect(await waitsOfRun(run.id)).toEqual([]);
+    expect(await allJobs()).toEqual([]);
+    expect(await readRun(run.id)).toMatchObject({
+      status: 'cancelled',
+      endReason: 'cancelled',
+      contactIgsid: 'pre-lock-contact',
+    });
+  });
+});
+
+describe(`${ADR_0001_CAS}`, () => {
+  it("a run advanced past the caller's version while still active is a no-op: run_moved, nothing written, logged at info only after commit", async () => {
+    const run = await seedRun(AUTHOR, 'pre-lock-contact');
+    required(
+      await inTx((tx) =>
+        advanceRun(tx, { id: run.id, expectedVersion: run.version, nextCursor: run.cursor + 1 }),
+      ),
+      'the advance CAS',
+    );
+    const lines: Record<string, unknown>[] = [];
+    const captured = pino(
+      { level: 'info' },
+      {
+        write: (line: string) => {
+          lines.push(JSON.parse(line) as Record<string, unknown>);
+        },
+      },
+    );
+    const post = new PostCommit();
+
+    const result = await inTx((tx) =>
+      openOrQueueWait(tx, { ...waitInput(run, tick()), post, log: captured }),
+    );
+
+    expect(result).toEqual({ outcome: 'run_moved', wait: null });
+    expect(lines).toEqual([]);
+    post.flush();
+    expect(lines).toMatchObject([
+      {
+        level: 30,
+        msg: 'wait not opened: run moved',
+        runId: run.id,
+        expectedVersion: run.version,
+        version: run.version + 1,
+        status: 'active',
+      },
+    ]);
+    expect(await waitsOfRun(run.id)).toEqual([]);
+    expect(await allJobs()).toEqual([]);
+    expect(await readRun(run.id)).toMatchObject({
+      status: 'active',
+      endReason: null,
+      version: run.version + 1,
+      contactIgsid: 'pre-lock-contact',
+    });
+  });
+
+  it('a run id that no longer exists throws naming the id and writes nothing', async () => {
+    const run = await seedRun();
+    const ghost = { ...run, id: randomUUID() };
+
+    await expect(inTx((tx) => openOrQueueWait(tx, waitInput(ghost, tick())))).rejects.toThrow(
+      `openOrQueueWait: no run with id ${ghost.id}`,
+    );
+    expect(await allJobs()).toEqual([]);
+    expect(await tdb.sql.selectFrom('waits').select('id').execute()).toEqual([]);
   });
 });
 
@@ -494,81 +696,6 @@ describe(`${ADR_0002_LOCK}`, () => {
 });
 
 describe(`${ADR_0002_RESTART}`, () => {
-  // Polls from a third connection; fails instead of hanging when A never blocks behind B.
-  async function waitUntilBlockedBy(
-    pid: number,
-    blockerPid: number,
-    isSettled: () => boolean,
-  ): Promise<void> {
-    const signal = AbortSignal.timeout(BLOCK_DEADLINE_MS);
-    for (;;) {
-      if (isSettled()) throw new Error(`backend ${String(pid)} finished without blocking on B`);
-      const { rows } = await sql<{
-        pids: number[];
-      }>`SELECT pg_blocking_pids(${pid}) AS pids`.execute(tdb.sql);
-      if ((rows[0]?.pids ?? []).includes(blockerPid)) return;
-      if (signal.aborted) {
-        throw new Error(
-          `backend ${String(pid)} was not blocked by ${String(blockerPid)} within ${String(BLOCK_DEADLINE_MS)} ms`,
-        );
-      }
-      await delay(POLL_INTERVAL_MS);
-    }
-  }
-
-  // B takes a key lock and makes an uncommitted write; A, under withRestart, must block behind B.
-  async function raceBehindB<TResult>(
-    holdB: (tx: Tx) => Promise<void>,
-    attemptA: (tx: Tx) => Promise<TResult>,
-  ): Promise<{ result: TResult; attempts: number; thrown: unknown[] }> {
-    const bPid = Promise.withResolvers<number>();
-    const releaseB = Promise.withResolvers<void>();
-    const b = inTx(async (tx) => {
-      await holdB(tx);
-      bPid.resolve(await backendPid(tx));
-      await releaseB.promise;
-    });
-    // B cannot finish before reporting its pid (it waits on releaseB), so only its failure matters.
-    void b.catch((err: unknown) => {
-      bPid.reject(err);
-    });
-    const blocker = await bPid.promise;
-
-    const aPid = Promise.withResolvers<number>();
-    const thrown: unknown[] = [];
-    let attempts = 0;
-    let aSettled = false;
-    const a = withRestart(tdb.db, async (tx) => {
-      attempts += 1;
-      if (attempts === 1) aPid.resolve(await backendPid(tx));
-      try {
-        return await attemptA(tx);
-      } catch (err) {
-        thrown.push(err);
-        throw err;
-      }
-    });
-    void a.then(
-      () => {
-        aSettled = true;
-      },
-      (err: unknown) => {
-        aSettled = true;
-        aPid.reject(err);
-      },
-    );
-
-    try {
-      await waitUntilBlockedBy(await aPid.promise, blocker, () => aSettled);
-    } finally {
-      releaseB.resolve();
-      // Settles both even when the poll threw, so no rejection goes unhandled.
-      await Promise.allSettled([a, b]);
-    }
-    await b;
-    return { result: await a, attempts, thrown };
-  }
-
   // B holds the raw key's lock with an uncommitted alias, so A resolves the raw key and then blocks.
   async function holdRawKeyWithAlias(tx: Tx): Promise<void> {
     await lockUserKey(tx, KEY);
@@ -604,16 +731,17 @@ describe(`${ADR_0002_RESTART}`, () => {
     expect(thrown).toHaveLength(1);
     expect(thrown[0]).toBeInstanceOf(RestartTransaction);
     expect(result.outcome).toBe('opened');
-    expect(result.wait.contactIgsid).toBe(BOUND);
+    const wait = required(result.wait, 'the opened wait');
+    expect(wait.contactIgsid).toBe(BOUND);
     expect((await readRun(run.id)).contactIgsid).toBe(BOUND);
     const waits = await tdb.sql
       .selectFrom('waits')
       .select('id')
       .where('run_id', '=', run.id)
       .execute();
-    expect(waits.map((w) => w.id)).toEqual([result.wait.id]);
+    expect(waits.map((w) => w.id)).toEqual([wait.id]);
     expect((await allJobs()).map((j) => [j.kind, j.dedupe_key])).toEqual([
-      ['send_prompt', `prompt:${result.wait.id}`],
+      ['send_prompt', `prompt:${wait.id}`],
     ]);
   });
 

@@ -15,6 +15,8 @@ function assertNonEmpty(fn: string, field: string, value: string): void {
   }
 }
 
+// fn may run up to maxTries times: give each attempt a fresh PostCommit (or discard it before
+// retrying), because callbacks queued by a rolled-back attempt must not flush.
 export async function withRestart<T>(db: Db, fn: (tx: Tx) => Promise<T>, maxTries = 3): Promise<T> {
   if (!Number.isSafeInteger(maxTries) || maxTries < 1) {
     throw new RangeError(`withRestart: maxTries must be a positive integer: ${String(maxTries)}`);
