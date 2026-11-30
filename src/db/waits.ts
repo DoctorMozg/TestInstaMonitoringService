@@ -85,6 +85,10 @@ function toCount(value: string | number | bigint, fn: string): number {
   return n;
 }
 
+// Literals, not bind parameters: only a literal lets a generic plan prove a partial index predicate.
+const OPEN = sql.lit('open');
+const QUEUED = sql.lit('queued');
+
 export async function insertWait(
   tx: Tx,
   p: {
@@ -148,7 +152,7 @@ export async function findOpenWait(tx: Tx, key: UserKey): Promise<WaitRecord | n
     .where('platform', '=', key.platform)
     .where('account_id', '=', key.accountId)
     .where('contact_igsid', '=', key.igsid)
-    .where('status', '=', 'open')
+    .where('status', '=', OPEN)
     .executeTakeFirst();
   return row === undefined ? null : toWait(row);
 }
@@ -160,14 +164,14 @@ export async function countQueued(tx: Tx, key: UserKey): Promise<number> {
     .where('platform', '=', key.platform)
     .where('account_id', '=', key.accountId)
     .where('contact_igsid', '=', key.igsid)
-    .where('status', '=', 'queued')
+    .where('status', '=', QUEUED)
     .executeTakeFirstOrThrow();
   return toCount(n, 'countQueued');
 }
 
-// Exported so the EXPLAIN test plans the exact query listQueuedOldestFirst runs.
-export function queuedWaitsQuery(tx: Tx, key: UserKey) {
-  return sqlOf(tx)
+// Waits of cancelled runs stay in the list; the closer skips them using runStatus.
+export async function listQueuedOldestFirst(tx: Tx, key: UserKey): Promise<QueuedWaitRecord[]> {
+  const rows = await sqlOf(tx)
     .selectFrom('waits as w')
     .innerJoin('runs as r', 'r.id', 'w.run_id')
     .selectAll('w')
@@ -175,14 +179,10 @@ export function queuedWaitsQuery(tx: Tx, key: UserKey) {
     .where('w.platform', '=', key.platform)
     .where('w.account_id', '=', key.accountId)
     .where('w.contact_igsid', '=', key.igsid)
-    .where('w.status', '=', 'queued')
+    .where('w.status', '=', QUEUED)
     .orderBy('w.queued_at')
-    .orderBy('w.id');
-}
-
-// Waits of cancelled runs stay in the list; the closer skips them using runStatus.
-export async function listQueuedOldestFirst(tx: Tx, key: UserKey): Promise<QueuedWaitRecord[]> {
-  const rows = await queuedWaitsQuery(tx, key).execute();
+    .orderBy('w.id')
+    .execute();
   return rows.map((row) => ({
     ...toWait(row),
     runStatus: oneOf(RUN_STATUSES, row.run_status, 'runs.status', `run ${row.run_id}`),
@@ -219,6 +219,10 @@ export async function closeWaitCas(
 ): Promise<WaitRecord | null> {
   if (p.from.length === 0) {
     throw new RangeError('closeWaitCas: from must name at least one status: []');
+  }
+  // hasOwn guards a runtime status outside the type, such as an inherited 'toString'.
+  if (!Object.hasOwn(WAIT_CLOSE_REASONS, p.to)) {
+    throw new RangeError(`closeWaitCas: unknown close status: ${String(p.to)}`);
   }
   const allowed: readonly WaitEndReason[] = WAIT_CLOSE_REASONS[p.to];
   if (!allowed.includes(p.endReason)) {
@@ -289,7 +293,8 @@ export async function rekeyWaits(
     .where('platform', '=', p.platform)
     .where('account_id', '=', p.accountId)
     .where('contact_igsid', '=', p.oldIgsid)
-    .where('status', 'in', ['open', 'queued'])
+    // OR of equalities, not IN: each arm can then match its own partial index (BitmapOr).
+    .where((eb) => eb.or([eb('status', '=', OPEN), eb('status', '=', QUEUED)]))
     .returning(['id', 'run_id'])
     .execute();
   return rows.map((row) => ({ id: row.id, runId: row.run_id }));
@@ -332,7 +337,7 @@ export async function countUnsentPromptsOlderThan(tx: Tx, cutoff: Date): Promise
   const { n } = await sqlOf(tx)
     .selectFrom('waits')
     .select((eb) => eb.fn.countAll().as('n'))
-    .where('status', '=', 'open')
+    .where('status', '=', OPEN)
     .where('prompt_sent_at', 'is', null)
     .where('opened_at', '<', cutoff)
     .executeTakeFirstOrThrow();
