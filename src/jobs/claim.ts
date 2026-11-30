@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { sql, type Expression, type ExpressionBuilder, type SqlBool } from 'kysely';
+import { sql } from 'kysely';
 import type { Logger } from 'pino';
 import { sqlOf, withTx, type Db, type Tx } from '#db/connection';
-import type { Platform } from '#db/enums';
-import type { DB, Json } from '#db/types';
+import type { Json } from '#db/types';
 import { PostCommit } from '#shared/post-commit';
 import { metrics } from '#shared/metrics';
-import { SEND_KINDS } from './kinds.ts';
 import { markDead, type DeadReason } from './dead.ts';
+import { notPaused } from './pause-filter.ts';
 import type { ClaimedJob, JobEnvelope } from './port.ts';
 
 type Candidate = {
@@ -36,9 +35,6 @@ type ClaimedRow = {
 type PayloadRead =
   { ok: true; envelope: JobEnvelope; body: unknown } | { ok: false; detail: string };
 
-const PLATFORM: Platform = 'instagram';
-const APP_ACCOUNT_ID = '*';
-const GATED_SEND_STATES = ['paused_abuse', 'reauth_required'] as const;
 const ENVELOPE_FIELDS = ['runId', 'waitId', 'accountId'] as const;
 const EXHAUSTED_ERROR = 'lease expired at max_attempts';
 
@@ -94,39 +90,6 @@ function toClaimedJob(
     firstReleasedAt: row.first_released_at,
     runAt: row.run_at,
     createdAt: row.created_at,
-  };
-}
-
-// Anti-join (ADR-0001/0005): a send job whose account has no row is still claimed.
-function notPaused(now: Date) {
-  return (eb: ExpressionBuilder<DB, 'jobs'>): Expression<SqlBool> => {
-    const appPaused = eb.exists(
-      eb
-        .selectFrom('accounts')
-        .select(sql.lit(1).as('one'))
-        .where('accounts.platform', '=', PLATFORM)
-        .where('accounts.account_id', '=', APP_ACCOUNT_ID)
-        .where('accounts.sends_paused_until', '>', now),
-    );
-    const accountGated = eb.exists(
-      eb
-        .selectFrom('accounts')
-        .select(sql.lit(1).as('one'))
-        .where('accounts.platform', '=', PLATFORM)
-        .whereRef('accounts.account_id', '=', 'jobs.account_id')
-        .where((a) =>
-          a.or([
-            a('accounts.sends_paused_until', '>', now),
-            a('accounts.send_state', 'in', GATED_SEND_STATES),
-          ]),
-        ),
-    );
-    return eb.not(
-      eb.or([
-        eb.and([eb('jobs.kind', 'in', SEND_KINDS), eb.or([appPaused, accountGated])]),
-        eb.and([eb('jobs.kind', '=', 'subscription_check'), appPaused]),
-      ]),
-    );
   };
 }
 
