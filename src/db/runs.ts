@@ -194,6 +194,8 @@ export async function advanceRun(
       }))
       .where('id', '=', p.id)
       .where('version', '=', p.expectedVersion)
+      // An ended run keeps its last version, so a caller holding it is stopped only by the status.
+      .where('status', '=', ACTIVE)
       .returningAll()
       .executeTakeFirst(),
   );
@@ -228,12 +230,16 @@ export async function endRun(
       }))
       .where('id', '=', p.id)
       .where('version', '=', p.expectedVersion)
+      // The pairing CHECK cannot see the old row, so only this fence keeps ended_at, ADR-0007's
+      // retention start, from being rewritten.
+      .where('status', '=', ACTIVE)
       .returningAll()
       .executeTakeFirst(),
   );
 }
 
 // The contact is not cursor state and the wait opener holds the user lock, so no version bump.
+// No status fence: the contact never changes how an ended run behaves.
 export async function setRunContact(tx: Tx, runId: string, contactIgsid: string): Promise<void> {
   const result = await sqlOf(tx)
     .updateTable('runs')
@@ -244,6 +250,8 @@ export async function setRunContact(tx: Tx, runId: string, contactIgsid: string)
   if (result.numUpdatedRows === 0n) throw new Error(`setRunContact: no run with id ${runId}`);
 }
 
+// No status fence: it runs in ADR-0002's send-success transaction, where a throw on an ended run
+// would roll back the send's bookkeeping.
 export async function rekeyRunsContact(
   tx: Tx,
   runIds: readonly string[],

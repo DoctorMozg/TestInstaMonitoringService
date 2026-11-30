@@ -42,8 +42,9 @@ const V1 = randomUUID();
 const V2 = randomUUID();
 
 type TerminalStatus = 'ended' | 'failed' | 'cancelled';
-// The unit spec's pairing table, kept independent of enums.ts so endRun has its own oracle.
-const SPEC_TERMINAL_PAIRS: [TerminalStatus, RunEndReason][] = [
+// ADR-0008 row 1's status/end_reason pairs (the design doc's runs.end_reason row),
+// kept apart from enums.ts so endRun has its own oracle.
+const ADR_TERMINAL_PAIRS: [TerminalStatus, RunEndReason][] = [
   ['ended', 'completed'],
   ['ended', 'timed_out'],
   ['ended', 'invalid_exhausted'],
@@ -266,6 +267,38 @@ describe(`${ADR_0001_CAS}`, () => {
     expect(await read(run.id)).toMatchObject({ cursor: 1, cursorSeq: 1, version: 1 });
   });
 
+  // expectedVersion 1 matches the ended row, so only the status fence can make this a lost CAS.
+  it.each<[TerminalStatus, RunEndReason]>([
+    ['ended', 'completed'],
+    ['failed', 'send_failed'],
+    ['cancelled', 'cancelled'],
+  ])(
+    'advanceRun on a run already %s, with its current version, is a lost CAS and leaves the row',
+    async (status, endReason) => {
+      const run = await insert();
+      const ended = await inTx((tx) =>
+        endRun(tx, { id: run.id, expectedVersion: 0, status, endReason, now: T1 }),
+      );
+
+      const moved = await inTx((tx) =>
+        advanceRun(tx, { id: run.id, expectedVersion: 1, nextCursor: 1 }),
+      );
+      const collected = await inTx((tx) =>
+        advanceRun(tx, {
+          id: run.id,
+          expectedVersion: 1,
+          nextCursor: 2,
+          contextSet: { key: 'email', value: 'a@b.co' },
+        }),
+      );
+
+      expect(ended).toMatchObject({ status, version: 1 });
+      expect(moved).toBeNull();
+      expect(collected).toBeNull();
+      expect(await read(run.id)).toEqual(ended);
+    },
+  );
+
   it('contextSet writes the collected value with jsonb_set in the same CAS', async () => {
     const run = await insert();
     const awkwardKey = 'a,b"{}\\';
@@ -307,7 +340,7 @@ describe(`${ADR_0001_CAS}`, () => {
 describe(`${ADR_0008_ROW_1_3}`, () => {
   resetBeforeEach();
 
-  it.each(SPEC_TERMINAL_PAIRS)(
+  it.each(ADR_TERMINAL_PAIRS)(
     'endRun writes status, reason and ended_at: %s / %s',
     async (status, endReason) => {
       const run = await insert();
@@ -372,6 +405,35 @@ describe(`${ADR_0008_ROW_1_3}`, () => {
       version: 1,
     });
   });
+
+  // expectedVersion 1 matches the ended row, so only the status fence keeps ended_at written once.
+  it.each<[TerminalStatus, RunEndReason]>([
+    ['ended', 'completed'],
+    ['failed', 'window_closed'],
+    ['cancelled', 'cancelled'],
+  ])(
+    'endRun on a run already %s, with its current version, returns null and keeps the first ended_at',
+    async (status, endReason) => {
+      const run = await insert();
+      const ended = await inTx((tx) =>
+        endRun(tx, { id: run.id, expectedVersion: 0, status, endReason, now: T1 }),
+      );
+
+      const rewritten = await inTx((tx) =>
+        endRun(tx, {
+          id: run.id,
+          expectedVersion: 1,
+          status: 'cancelled',
+          endReason: 'cancelled',
+          now: T2,
+        }),
+      );
+
+      expect(ended).toMatchObject({ status, endReason, endedAt: T1, version: 1 });
+      expect(rewritten).toBeNull();
+      expect(await read(run.id)).toEqual(ended);
+    },
+  );
 
   it('the pairing CHECK rejects a mismatch written directly', async () => {
     const run = await insert();
