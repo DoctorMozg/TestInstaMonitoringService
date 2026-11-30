@@ -170,6 +170,23 @@ const UNLESS_RHS = new RegExp(String.raw`^\(${SEL} == ${NUM}\)$`);
 const AGE = new RegExp(String.raw`^time\(\) - max(?: by \((\w+)\) )?\(${SEL}\) > ${NUM}$`);
 const INCREASE = new RegExp(String.raw`^increase\(${SEL}\[(\d+[smh])\]\) > ${NUM}$`);
 const ABSENT = new RegExp(String.raw`^absent\(${SEL} == ${NUM}\)$`);
+const RATE_FLOOR = new RegExp(
+  String.raw`^\(sum\(rate\(${SEL}\[(\d+[smh])\]\)\) or vector\(0\)\) < ${NUM}$`,
+);
+
+// Fewer than 2 samples give no increase, as PromQL drops such series.
+function counterIncrease(values: number[]): number | undefined {
+  const [first, ...rest] = values;
+  if (first === undefined || rest.length === 0) return undefined;
+  let prev = first;
+  let delta = 0;
+  // A drop is a counter reset: the restarted process counted from 0 up to cur.
+  for (const cur of rest) {
+    delta += cur >= prev ? cur - prev : cur;
+    prev = cur;
+  }
+  return delta;
+}
 
 export function evaluate(expr: string, store: SeriesStore, t: number): Labels[] {
   const unsupported = (): Error => new Error(`rule-eval: unsupported expression: ${expr}`);
@@ -200,18 +217,22 @@ export function evaluate(expr: string, store: SeriesStore, t: number): Labels[] 
   if (inc) {
     const [, name = '', body, w = '', n] = inc;
     return window(parseSelector(name, body), parseDuration(w), store, t)
-      .filter(({ values: [first, ...rest] }) => {
-        if (first === undefined || rest.length === 0) return false;
-        let prev = first;
-        let delta = 0;
-        // A drop is a counter reset: the restarted process counted from 0 up to cur.
-        for (const cur of rest) {
-          delta += cur >= prev ? cur - prev : cur;
-          prev = cur;
-        }
-        return delta > Number(n);
-      })
+      .filter(({ values }) => (counterIncrease(values) ?? -Infinity) > Number(n))
       .map((s) => s.labels);
+  }
+
+  const floor = RATE_FLOOR.exec(expr);
+  if (floor) {
+    const [, name = '', body, w = '', n] = floor;
+    const ws = parseDuration(w);
+    // Unlike Prometheus, no extrapolation to the window edges, so tests keep rates far from the floor.
+    let total = 0;
+    for (const { values } of window(parseSelector(name, body), ws, store, t)) {
+      const increase = counterIncrease(values);
+      if (increase !== undefined) total += increase / ws;
+    }
+    // or vector(0): an empty sum counts as 0.
+    return total < Number(n) ? [{}] : [];
   }
 
   const abs = ABSENT.exec(expr);

@@ -11,6 +11,8 @@ const ADR_0008_ROW_9 =
   'ADR-0008 row 9: "a stopped sampler raises the staleness alert within about 4 min; with no worker scraped the absence alert fires; the first `paused_abuse` after a restart raises its alert"';
 const ADR_0008_ROW_20 =
   'ADR-0008 row 20: "checks failing for 105 min, so the last success is over 1 h old for 45 min, raise the age alert; a `\'*\'` pause skips the check and suppresses the alert; an account with no retained success reports 0 and alerts"';
+const ADR_0004_WEBHOOK_FLOOR =
+  'ADR-0004: "webhook-rate drop (200s acked, counted in-process, not from `inbox_events`, so it still fires when Postgres is down)"';
 
 const RULES = fileURLToPath(new URL('../../ops/prometheus/alerts.rules.yml', import.meta.url));
 // Read inside each test, so a broken rules file fails the rule tests but not the evaluator self-checks.
@@ -106,7 +108,7 @@ describe('rule-eval', () => {
 const EXPECTED: ReadonlyArray<readonly [string, string, string, string, string]> = [
   [
     'WebhookRateBelowFloor',
-    '(sum(rate(webhook_acks_total[5m])) or vector(0)) < 0.01',
+    '(sum(rate(webhook_acks_total{status="200"}[5m])) or vector(0)) < 0.01',
     '15m',
     'warning',
     'ADR-0004',
@@ -236,6 +238,60 @@ describe(`${ADR_0008_ROW_9_RULES}: metric map`, () => {
 
   it('the webhook floor is marked as tuned after launch', () => {
     expect(readFileSync(RULES, 'utf8')).toContain('tuned after launch');
+  });
+});
+
+describe(`${ADR_0004_WEBHOOK_FLOOR}`, () => {
+  const API: Labels = { job: 'api', role: 'api', instance: 'api-1:3000' };
+  // Starts 10 min early, so every evaluation from T0 sees a full 5 min window.
+  const START = T0 - 600;
+  const END = T0 + 1200;
+  const acks = (status: string, perStep: number): Series =>
+    sampled({ ...API, status }, START, END, (t) => ((t - START) / STEP) * perStep);
+
+  it('a Postgres outage answering only 5xx raises the floor alert after 15 min', async () => {
+    // Real exporter output: status="200" comes only from initMetricLabels, so it stays at 0.
+    registry.resetMetrics();
+    initMetricLabels(SAMPLE);
+    const store: SeriesStore = new Map();
+    for (let t = START; t <= END; t += STEP) {
+      metrics.webhookAcksTotal.inc({ status: '500' }, 2);
+      ingestExposition(store, await registry.metrics(), t, API);
+    }
+    const states = run('WebhookRateBelowFloor', store, END);
+    // True from T0, plus for 15 m = 900 s.
+    expect(firedAt(states)).toBe(T0 + 900);
+    expect(stateAt(states, T0)).toBe('pending');
+  });
+
+  it('with no api target scraped, or vector(0) keeps the floor alert true', () => {
+    expect(evaluate(rule('WebhookRateBelowFloor').expr, new Map(), T0)).toEqual([{}]);
+  });
+
+  it('with no 200 series exported, rising 503 and 401 acks still raise the floor alert', () => {
+    const store: SeriesStore = new Map([['webhook_acks_total', [acks('503', 2), acks('401', 1)]]]);
+    const states = run('WebhookRateBelowFloor', store, END);
+    expect(firedAt(states)).toBe(T0 + 900);
+    expect(stateAt(states, T0)).toBe('pending');
+  });
+
+  it('a steady stream of 200 acks above the floor keeps it inactive', () => {
+    // Live 5xx acks do not trigger it: a degraded but live webhook stays inactive.
+    const store: SeriesStore = new Map([['webhook_acks_total', [acks('200', 1), acks('500', 2)]]]);
+    expect(notInactive(run('WebhookRateBelowFloor', store, END))).toEqual([]);
+  });
+
+  it('a healthy 200 stream whose counter resets mid-window stays inactive', () => {
+    const tReset = T0 + 300;
+    // An api restart drops the counter to 0; a naive last - first would go negative and fire.
+    const restarted = sampled(
+      { ...API, status: '200' },
+      START,
+      END,
+      (t) => (t < tReset ? t - START : t - tReset) / STEP,
+    );
+    const store: SeriesStore = new Map([['webhook_acks_total', [restarted]]]);
+    expect(notInactive(run('WebhookRateBelowFloor', store, END))).toEqual([]);
   });
 });
 
