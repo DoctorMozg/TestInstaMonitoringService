@@ -569,8 +569,109 @@ describe(`${ADR_0005_RATE_LIMITED}`, () => {
     expect(await read(ACCT_A)).toMatchObject({
       sendsPausedUntil: at(HOUR_MS),
       pausedReason: 'abuse_1996',
+      prTokens: 0,
+      sendTokens: 0,
+      prRefilledAt: at(HOUR_MS),
+      sendRefilledAt: at(HOUR_MS),
+    });
+    // Without the moved zero start, 45 min of refill would let both buckets burst at the lapse.
+    expect(await take(ACCT_A, 'send', at(HOUR_MS))).toEqual({
+      ok: false,
+      reason: 'no_token',
+      retryAt: at(HOUR_MS + SEND_HALF_RATE_REFILL_MS),
+    });
+    expect(await take(ACCT_A, 'pr', at(HOUR_MS))).toEqual({
+      ok: false,
+      reason: 'no_token',
+      retryAt: at(HOUR_MS + PR_HALF_RATE_REFILL_MS),
     });
     expect(await apply1996At(ACCT_A, at(2 * HOUR_MS))).toBe('escalated');
+  });
+
+  it('a pause no longer than the 1996 pause moves neither bucket away from the 1996 end', async () => {
+    await seed(ACCT_A);
+    await apply1996At(ACCT_A, T0);
+    const pause = (until: Date) =>
+      inTx((tx) => pauseAccountUntil(tx, { accountId: ACCT_A, until, reason: 'rate_limited' }));
+
+    await pause(at(PAUSE_MS));
+    await pause(at(10 * MINUTE_MS));
+
+    expect(await read(ACCT_A)).toMatchObject({
+      sendsPausedUntil: at(PAUSE_MS),
+      prTokens: 0,
+      sendTokens: 0,
+      prRefilledAt: at(PAUSE_MS),
+      sendRefilledAt: at(PAUSE_MS),
+    });
+  });
+
+  it('only a bucket still at its 1996 zero start moves to the longer pause end', async () => {
+    // Send holds tokens, so only pr carries the zero-start marker.
+    await seed(ACCT_A, {
+      sends_paused_until: at(PAUSE_MS),
+      rate_factor: 0.5,
+      rate_until: at(PAUSE_MS + HALF_RATE_MS),
+      paused_reason: 'abuse_1996',
+      pr_tokens: 0,
+      pr_refilled_at: at(PAUSE_MS),
+      send_tokens: 3,
+      send_refilled_at: at(PAUSE_MS),
+    });
+
+    await inTx((tx) =>
+      pauseAccountUntil(tx, { accountId: ACCT_A, until: at(HOUR_MS), reason: 'rate_limited' }),
+    );
+
+    expect(await read(ACCT_A)).toMatchObject({
+      sendsPausedUntil: at(HOUR_MS),
+      prTokens: 0,
+      prRefilledAt: at(HOUR_MS),
+      sendTokens: 3,
+      sendRefilledAt: at(PAUSE_MS),
+    });
+  });
+
+  it('a longer pause leaves a drained bucket that is not at a zero start where it is', async () => {
+    // Takes drained both buckets at 5 min, so their refill time differs from the pause end.
+    await seed(ACCT_A, {
+      sends_paused_until: at(10 * MINUTE_MS),
+      paused_reason: 'rate_limited',
+      pr_tokens: 0,
+      pr_refilled_at: at(5 * MINUTE_MS),
+      send_tokens: 0,
+      send_refilled_at: at(5 * MINUTE_MS),
+    });
+
+    await inTx((tx) =>
+      pauseAccountUntil(tx, { accountId: ACCT_A, until: at(HOUR_MS), reason: 'rate_limited' }),
+    );
+
+    expect(await read(ACCT_A)).toMatchObject({
+      sendsPausedUntil: at(HOUR_MS),
+      prTokens: 0,
+      prRefilledAt: at(5 * MINUTE_MS),
+      sendTokens: 0,
+      sendRefilledAt: at(5 * MINUTE_MS),
+    });
+  });
+
+  it('a second longer pause moves both 1996 zero starts again', async () => {
+    await seed(ACCT_A);
+    await apply1996At(ACCT_A, T0);
+    const pause = (until: Date) =>
+      inTx((tx) => pauseAccountUntil(tx, { accountId: ACCT_A, until, reason: 'rate_limited' }));
+
+    await pause(at(HOUR_MS));
+    await pause(at(2 * HOUR_MS));
+
+    expect(await read(ACCT_A)).toMatchObject({
+      sendsPausedUntil: at(2 * HOUR_MS),
+      prTokens: 0,
+      sendTokens: 0,
+      prRefilledAt: at(2 * HOUR_MS),
+      sendRefilledAt: at(2 * HOUR_MS),
+    });
   });
 
   it("a rate-limit pause on a gated account keeps the gate's reason", async () => {
