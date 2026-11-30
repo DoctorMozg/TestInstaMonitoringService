@@ -85,8 +85,9 @@ const ENUM_CHECKS: [string, readonly string[]][] = [
   ['jobs_kind_check', JOB_KIND_VALUES],
   ['jobs_status_check', JOB_STATUSES],
 ];
-// The unit spec's pairing table, kept independent of enums.ts so the matrix has its own oracle.
-const SPEC_TERMINAL_REASONS = {
+// ADR-0008 row 1 pairing table (design doc 0001 runs.end_reason row), copied here
+// rather than imported from enums.ts so the matrix has an independent oracle.
+const ADR_TERMINAL_REASONS = {
   ended: [
     'completed',
     'timed_out',
@@ -98,9 +99,9 @@ const SPEC_TERMINAL_REASONS = {
   failed: ['send_failed', 'window_closed'],
   cancelled: ['cancelled'],
 } satisfies Record<Exclude<RunStatus, 'active'>, readonly RunEndReason[]>;
-const SPEC_ALLOWED_REASONS: Record<RunStatus, readonly (RunEndReason | null)[]> = {
+const ADR_ALLOWED_REASONS: Record<RunStatus, readonly (RunEndReason | null)[]> = {
   active: [null],
-  ...SPEC_TERMINAL_REASONS,
+  ...ADR_TERMINAL_REASONS,
 };
 const BEHAVIOR_CHECKS = [
   'runs_status_end_reason_check',
@@ -178,7 +179,7 @@ function literals(checkDef: string): string[] {
 }
 
 function pairAllowed(status: RunStatus, reason: RunEndReason | null): boolean {
-  return SPEC_ALLOWED_REASONS[status].includes(reason);
+  return ADR_ALLOWED_REASONS[status].includes(reason);
 }
 
 type Automation = { automationId: string; versionId: string };
@@ -356,11 +357,11 @@ describe(`${ADR_0008_ROW_4}`, () => {
 describe(`${ADR_0008_ROW_1}`, () => {
   resetBeforeEach();
 
-  it('RUN_STATUS_REASONS equals the spec pairing table', () => {
-    expect(RUN_STATUS_REASONS).toEqual(SPEC_TERMINAL_REASONS);
+  it('RUN_STATUS_REASONS equals the ADR-0008 row 1 pairing table', () => {
+    expect(RUN_STATUS_REASONS).toEqual(ADR_TERMINAL_REASONS);
   });
 
-  it('the status/end_reason CHECK accepts exactly the spec pairs', async () => {
+  it('the status/end_reason CHECK accepts exactly the ADR-0008 row 1 pairs', async () => {
     const a = await insertAutomation();
     const reasons = [null, ...RUN_END_REASONS];
     const actual: [RunStatus, RunEndReason | null, string][] = [];
