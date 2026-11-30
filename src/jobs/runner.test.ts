@@ -5,7 +5,7 @@ import { sql } from 'kysely';
 import pg from 'pg';
 import pino from 'pino';
 import type { Logger, LoggerOptions } from 'pino';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeClock } from '../../tests/support/fake-clock.ts';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
 import { startStopwatch, type Clock } from '#clock/clock';
@@ -1179,49 +1179,61 @@ describe(`${ADR_0005_STALL}`, () => {
 
 describe(`${ADR_0001_WALL_CAP}`, () => {
   it('a handler that ignores its signal is aborted at wallCapMs, stops heartbeating and is reclaimed once the lease expires', async () => {
-    const wallCapMs = 150;
+    const wallCapMs = 500;
     const id = await enqueueJob('process_inbox');
     const hold = gate();
     let signal: AbortSignal | undefined;
     let abortedAfterMs: number | undefined;
-    const sw = startStopwatch();
+    let wallTimerStarted: ReturnType<typeof startStopwatch> | undefined;
     const capped = runnerWith(
       {
         process_inbox: async (ctx) => {
           signal = ctx.signal;
           ctx.signal.addEventListener('abort', () => {
-            abortedAfterMs = sw.elapsedMs();
+            abortedAfterMs = required(wallTimerStarted, 'the wall timer start').elapsedMs();
           });
           await hold.opened;
         },
       },
       { wallCapMs, heartbeatMs: FAST_HEARTBEAT_MS },
     );
-    const run = track(capped.runOnce());
-    await until(() => signal?.aborted === true, 'the wall cap to abort the handler');
+    const realSetTimeout = globalThis.setTimeout;
+    const timerSpy = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback, ms, ...args) => {
+        if (ms === wallCapMs) wallTimerStarted = startStopwatch();
+        return realSetTimeout(callback, ms, ...args);
+      });
+    try {
+      const run = track(capped.runOnce());
+      await until(() => signal?.aborted === true, 'the wall cap to abort the handler');
 
-    expect(required(signal, 'the job signal').reason).toMatchObject({ message: 'wall-time cap' });
-    expect(required(abortedAfterMs, 'the abort time')).toBeGreaterThanOrEqual(
-      wallCapMs - TIMER_JITTER_MS,
-    );
-    clock.advance(LEASE_MS + 1);
-    // Several heartbeat periods: a heartbeat still running would push lease_until past the clock.
-    await delay(FAST_HEARTBEAT_MS * 5);
-    const reclaimed: ClaimedJob[] = [];
-    const second = runnerWith({
-      process_inbox: async (ctx) => {
-        reclaimed.push(ctx.job);
-        await completeJob(ctx);
-      },
-    });
+      expect(required(signal, 'the job signal').reason).toMatchObject({ message: 'wall-time cap' });
+      expect(required(abortedAfterMs, 'the abort time')).toBeGreaterThanOrEqual(
+        wallCapMs - TIMER_JITTER_MS,
+      );
+      clock.advance(LEASE_MS + 1);
+      // Several heartbeat periods: a heartbeat still running would push lease_until past the clock.
+      await delay(FAST_HEARTBEAT_MS * 5);
+      const reclaimed: ClaimedJob[] = [];
+      const second = runnerWith({
+        process_inbox: async (ctx) => {
+          reclaimed.push(ctx.job);
+          await completeJob(ctx);
+        },
+      });
 
-    expect(await second.runOnce()).toBe(1);
-    expect(reclaimed.map((j) => ({ id: j.id, attempts: j.attempts }))).toEqual([
-      { id, attempts: 2 },
-    ]);
-    expect((await jobRow(id)).status).toBe('done');
-    hold.open();
-    await run;
+      expect(await second.runOnce()).toBe(1);
+      expect(reclaimed.map((j) => ({ id: j.id, attempts: j.attempts }))).toEqual([
+        { id, attempts: 2 },
+      ]);
+      expect((await jobRow(id)).status).toBe('done');
+      hold.open();
+      await run;
+    } finally {
+      timerSpy.mockRestore();
+      hold.open();
+    }
   });
 
   it('the wall-time cap prevents a handler starting after a stalled activation commits', async () => {
