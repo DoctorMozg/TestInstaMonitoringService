@@ -485,18 +485,60 @@ describe(`${ADR_0001_SEND_KIND}`, () => {
 });
 
 describe(`${ADR_0006_MIGRATIONS}`, () => {
-  it('migrateToLatest applies 0001_init on a fresh database and nothing on a second run', async () => {
+  it('migrateToLatest applies all migrations on a fresh database and nothing on a second run', async () => {
     const { db } = await scratchDb('migrate_fresh');
 
-    expect(await migrateToLatest(db)).toEqual(['0001_init']);
+    expect(await migrateToLatest(db)).toEqual(['0001_init', '0002_job_attempt_started']);
     expect(await migrateToLatest(db)).toEqual([]);
     const history = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(
       sqlOf(db),
     );
-    expect(history.rows).toEqual([{ name: '0001_init' }]);
+    expect(history.rows.map((row) => row.name).toSorted()).toEqual([
+      '0001_init',
+      '0002_job_attempt_started',
+    ]);
+    const column = await sql<{ default_value: string | null; is_nullable: string }>`
+      SELECT column_default AS default_value, is_nullable FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'attempt_started'
+    `.execute(sqlOf(db));
+    expect(column.rows).toEqual([{ default_value: 'false', is_nullable: 'NO' }]);
     const seeded = await sqlOf(db).selectFrom('accounts').select(['id', 'account_id']).execute();
     expect(seeded).toEqual([{ id: STAR_ID, account_id: '*' }]);
     expect(await migrateToLatest(tdb.db)).toEqual([]);
+  });
+
+  it('marks legacy running attempts as started while other statuses remain unstarted', async () => {
+    const { db } = await scratchDb('migrate_job_attempt');
+    const kysely = sqlOf(db);
+    const initial = await readFile(
+      new URL('../../migrations/0001_init.sql', import.meta.url),
+      'utf8',
+    );
+    await sql.raw(initial).execute(kysely);
+    await sql`CREATE TABLE kysely_migration (name varchar(255) PRIMARY KEY, timestamp varchar(255) NOT NULL)`.execute(
+      kysely,
+    );
+    await sql`INSERT INTO kysely_migration (name, timestamp) VALUES ('0001_init', '2026-01-01T00:00:00.000Z')`.execute(
+      kysely,
+    );
+    const statuses = ['queued', 'running', 'done', 'dead'] as const;
+    for (const status of statuses) {
+      await kysely
+        .insertInto('jobs')
+        .values(jobRow({ status, attempts: 1 }))
+        .execute();
+    }
+
+    expect(await migrateToLatest(db)).toEqual(['0002_job_attempt_started']);
+    const result = await sql<{ status: string; attempt_started: boolean }>`
+      SELECT status, attempt_started FROM jobs ORDER BY status
+    `.execute(kysely);
+    expect(result.rows).toEqual([
+      { status: 'dead', attempt_started: false },
+      { status: 'done', attempt_started: false },
+      { status: 'queued', attempt_started: false },
+      { status: 'running', attempt_started: true },
+    ]);
   });
 
   // jobs is the last CREATE TABLE in 0001_init.sql, so every earlier statement ran before the failure.
@@ -647,7 +689,10 @@ describe('test database helper', () => {
     expect(accounts).toEqual([{ account_id: '*', sends_paused_until: null }]);
     expect(await tdb.sql.selectFrom('jobs').selectAll().execute()).toEqual([]);
     const history = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(tdb.sql);
-    expect(history.rows).toEqual([{ name: '0001_init' }]);
+    expect(history.rows.map((row) => row.name).toSorted()).toEqual([
+      '0001_init',
+      '0002_job_attempt_started',
+    ]);
   });
 });
 
