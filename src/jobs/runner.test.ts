@@ -1,0 +1,1353 @@
+import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { sql } from 'kysely';
+import pg from 'pg';
+import pino from 'pino';
+import type { Logger } from 'pino';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { FakeClock } from '../../tests/support/fake-clock.ts';
+import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
+import { startStopwatch } from '#clock/clock';
+import { createDb, destroyDb, sqlOf, withTx, type Db, type Tx } from '#db/connection';
+import type { Json } from '#db/types';
+import { currentLogFields, type LogFields } from '#shared/log-context';
+import { metrics } from '#shared/metrics';
+import { JOB_KINDS, KIND_SPECS, type JobKind } from './kinds.ts';
+import type { ClaimedJob, DeadJobInfo, FencedResult, JobEnvelope, JobLease } from './port.ts';
+import { enqueue } from './enqueue.ts';
+import { listDead, registerOnDead } from './dead.ts';
+import { complete } from './results.ts';
+import { createRunner, type JobContext, type JobHandler, type RunnerDeps } from './runner.ts';
+
+// The onDead registry is process-global with no reset: execute_step is registered once in
+// beforeAll, and send_retry_prompt is never registered so its dead mark always rejects.
+
+const ADR_0001_FENCING =
+  'ADR-0001: "Fencing: a worker blocked past its lease cannot commit; only the reclaiming worker\'s result is recorded, the stale transaction rolls back and logs 0 rows. A heartbeat returning 0 rows aborts the job before any platform call."';
+const ADR_0001_LEASE =
+  'ADR-0001: "Lease: `lease >= adapter timeout + commit margin`. Defaults: adapter HTTP timeout 10 s, lease 60 s, heartbeat every 20 s for a running job."';
+const ADR_0001_WALL_CAP =
+  'ADR-0001: "A handler past 5 min wall time is aborted and its job is reclaimed."';
+const ADR_0001_UNKNOWN =
+  'ADR-0001: "Unknown `payload_v` or `kind` is released with +5 min and not dead; with `first_released_at` older than 24 h it goes `dead` with `unknown_payload_v` visible in `listDead`; a successful handling clears `first_released_at`. Previous-release fixtures run."';
+const ADR_0001_FAIL =
+  'ADR-0001: "`fail` keeps the attempt taken at claim, applies per-kind backoff or the explicit `runAt` (ambiguous sends, ADR-0005), and goes `dead` at `max_attempts`"';
+const ADR_0001_DEAD_LINE =
+  'ADR-0001: "a `dead` job logs an error line with `kind`, `dedupe_key` and `run_id` (if any)"';
+const ADR_0001_POLL =
+  'ADR-0001: "Poll loop: claim again immediately while a claim returns work; when idle, back off from 250 ms to 2 s."';
+const ADR_0001_CLAIM_SECONDS = 'ADR-0001: "the claim loop records `jobs_claim_seconds`"';
+const ADR_0004_CONCURRENCY = 'ADR-0004: "Worker send concurrency: at most 4 jobs per worker."';
+const DESIGN_DRAIN =
+  'Design: "worker: stop claiming, wait up to 25 s for running jobs, exit; unfinished jobs are reclaimed when their lease expires and take the ambiguous-send path if they were mid-send."';
+const ADR_0006_LOG_CONTEXT =
+  'ADR-0006: "An AsyncLocalStorage context is set by the jobs runner for each claimed job and by the Fastify request hook for each request, so run, job and account ids appear on every line."';
+
+const T0 = new Date('2026-01-01T12:00:00.000Z');
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const RELEASE_DELAY_MS = 5 * MINUTE_MS;
+// ADR-0001 defaults; the real-time ones never fire inside a test unless a test shortens them.
+const LEASE_MS = 60_000;
+const HEARTBEAT_MS = 20_000;
+const WALL_CAP_MS = 300_000;
+const POLL_MIN_MS = 10;
+const POLL_MAX_MS = 50;
+const FAST_HEARTBEAT_MS = 20;
+const WAIT_DEADLINE_MS = 10_000;
+const WAIT_STEP_MS = 5;
+const ACCT_A = 'acct-a';
+const PINO_WARN = 40;
+const PINO_ERROR = 50;
+const DEAD_LINE_MSG = 'job dead';
+const UNKNOWN_PAYLOAD_V = 'unknown_payload_v';
+const PAYLOAD_SENTINEL = 'p-sentinel-5b7d';
+
+// Stand-ins for payloads written by the previous release: every kind's v1 body.
+const V1_FIXTURES: Record<JobKind, unknown> = {
+  process_inbox: { inboxEventId: 'ev-1' },
+  wait_timeout: { waitId: 'w-1' },
+  reroute_unmatched: { waitId: 'w-1', aliasId: 'al-1' },
+  execute_step: { runId: 'r-1', cursorSeq: 0 },
+  send_prompt: { waitId: 'w-1' },
+  send_retry_prompt: { waitId: 'w-1', invalidCount: 1 },
+  cancel_runs: {
+    automationVersionId: 'av-1',
+    requestId: 'req-1',
+    requestedAt: '2025-12-31T23:00:00Z',
+  },
+  subscription_check: { accountId: ACCT_A },
+  retention_sweep: { day: '2025-12-31' },
+};
+
+type Runner = ReturnType<typeof createRunner>;
+type Line = Record<string, unknown>;
+type Capture = { logger: Logger; lines: () => Line[]; raw: () => string };
+
+let tdb: TestDatabase;
+let clock: FakeClock;
+let logs: Capture;
+const runners: Runner[] = [];
+const openers: Array<() => void> = [];
+const background: Array<Promise<unknown>> = [];
+const hookCalls: Array<{ job: DeadJobInfo; statusInTx: string }> = [];
+
+function isRecord(v: unknown): v is Line {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+// Plain pino without redaction, so a payload or message leak is not masked.
+function capture(): Capture {
+  const chunks: string[] = [];
+  const destination = new Writable({
+    write(chunk: Buffer, _enc, cb: () => void) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  const raw = (): string => chunks.join('');
+  const lines = (): Line[] =>
+    raw()
+      .split('\n')
+      .filter((l) => l !== '')
+      .map((l) => {
+        const parsed: unknown = JSON.parse(l);
+        if (!isRecord(parsed)) throw new Error(`log line is not a JSON object: ${l}`);
+        return parsed;
+      });
+  return { logger: pino({ level: 'debug' }, destination), lines, raw };
+}
+
+beforeAll(async () => {
+  tdb = await startTestDatabase();
+  registerOnDead('execute_step', async (tx, job) => {
+    const row = await sqlOf(tx)
+      .selectFrom('jobs')
+      .select('status')
+      .where('id', '=', job.id)
+      .executeTakeFirstOrThrow();
+    hookCalls.push({ job, statusInTx: row.status });
+  });
+});
+
+afterAll(async () => {
+  // tdb is unassigned when beforeAll failed.
+  await (tdb as TestDatabase | undefined)?.stop();
+});
+
+beforeEach(async () => {
+  await tdb.reset();
+  hookCalls.length = 0;
+  clock = new FakeClock(T0);
+  logs = capture();
+});
+
+// Stops every loop and blocked handler before the next test truncates the tables under them;
+// once all are cleaned up, a drain or tracked background call that rejected fails the test.
+afterEach(async () => {
+  for (const open of openers.splice(0)) open();
+  const settled = [
+    ...(await Promise.allSettled(runners.splice(0).map((r) => r.drain(5_000, 1_000)))),
+    ...(await Promise.allSettled(background.splice(0))),
+  ];
+  const rejected = settled.flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []));
+  if (rejected.length > 0) {
+    throw new AggregateError(
+      rejected,
+      `${String(rejected.length)} runner drain or background call(s) rejected`,
+    );
+  }
+});
+
+function required<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined)
+    throw new Error(`expected ${what}, got ${String(value)}`);
+  return value;
+}
+
+function at(base: Date, ms: number): Date {
+  return new Date(base.getTime() + ms);
+}
+
+function runnerWith(
+  handlers: RunnerDeps['handlers'],
+  overrides: Partial<Omit<RunnerDeps, 'handlers'>> = {},
+): Runner {
+  const runner = createRunner({
+    db: tdb.db,
+    clock,
+    log: logs.logger,
+    handlers,
+    concurrency: 4,
+    leaseMs: LEASE_MS,
+    heartbeatMs: HEARTBEAT_MS,
+    wallCapMs: WALL_CAP_MS,
+    pollMinMs: POLL_MIN_MS,
+    pollMaxMs: POLL_MAX_MS,
+    ...overrides,
+  });
+  runners.push(runner);
+  return runner;
+}
+
+// afterEach reports a rejection; the side observer only keeps it from also going unhandled.
+function track<T>(p: Promise<T>): Promise<T> {
+  background.push(p);
+  void p.catch(() => undefined);
+  return p;
+}
+
+function gate(): { open: () => void; opened: Promise<void> } {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const open = (): void => resolve();
+  openers.push(open);
+  return { open, opened: promise };
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) =>
+    signal.addEventListener('abort', () => resolve(), { once: true }),
+  );
+}
+
+async function until(
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  deadlineMs = WAIT_DEADLINE_MS,
+): Promise<void> {
+  const sw = startStopwatch();
+  while (!(await cond())) {
+    if (sw.elapsedMs() > deadlineMs) {
+      throw new Error(`timed out after ${String(deadlineMs)} ms waiting for ${what}`);
+    }
+    await delay(WAIT_STEP_MS);
+  }
+}
+
+async function enqueueJob(
+  kind: JobKind,
+  opts: { body?: unknown; envelope?: JobEnvelope } = {},
+): Promise<string> {
+  const res = await withTx(tdb.db, (tx) =>
+    enqueue(tx, {
+      kind,
+      body: opts.body ?? V1_FIXTURES[kind],
+      payloadV: 1,
+      dedupeKey: `test:${randomUUID()}`,
+      accountId: ACCT_A,
+      runAt: clock.now(),
+      now: clock.now(),
+      envelope: opts.envelope ?? { accountId: ACCT_A },
+    }),
+  );
+  if (res.status !== 'enqueued') throw new Error(`expected enqueued, got ${res.status}`);
+  return res.id;
+}
+
+// Test-only insert for rows enqueue refuses: unknown payload_v, a failing body, a broken envelope.
+async function seedRaw(s: { kind: JobKind; payloadV: number; payload: unknown }): Promise<string> {
+  const id = randomUUID();
+  await tdb.sql
+    .insertInto('jobs')
+    .values({
+      id,
+      kind: s.kind,
+      payload: sql<Json>`CAST(${JSON.stringify(s.payload)} AS jsonb)`,
+      payload_v: s.payloadV,
+      account_id: ACCT_A,
+      first_released_at: null,
+      priority: KIND_SPECS[s.kind].priority,
+      run_at: clock.now(),
+      attempts: 0,
+      max_attempts: KIND_SPECS[s.kind].maxAttempts,
+      status: 'queued',
+      lease_token: null,
+      lease_until: null,
+      dedupe_key: `seed:${id}`,
+      last_error: null,
+      created_at: clock.now(),
+      finished_at: null,
+    })
+    .execute();
+  return id;
+}
+
+// Test-only setup: stands for earlier failed attempts without replaying them.
+async function setAttempts(id: string, attempts: number): Promise<void> {
+  await tdb.sql.updateTable('jobs').set({ attempts }).where('id', '=', id).execute();
+}
+
+// Stands for another worker reclaiming the job: the holder's token no longer matches.
+async function stealLease(id: string): Promise<string> {
+  const thief = randomUUID();
+  await tdb.sql.updateTable('jobs').set({ lease_token: thief }).where('id', '=', id).execute();
+  return thief;
+}
+
+function jobRow(id: string) {
+  return tdb.sql.selectFrom('jobs').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
+}
+
+function leaseOf(job: ClaimedJob): JobLease {
+  return { id: job.id, leaseToken: job.leaseToken };
+}
+
+function completeJob(ctx: JobContext): Promise<FencedResult> {
+  return withTx(tdb.db, (tx) => complete(tx, leaseOf(ctx.job), ctx.clock.now()));
+}
+
+const completing: JobHandler = async (ctx) => {
+  await completeJob(ctx);
+};
+
+function only(kind: JobKind, handler: JobHandler): RunnerDeps['handlers'] {
+  const handlers: RunnerDeps['handlers'] = {};
+  handlers[kind] = handler;
+  return handlers;
+}
+
+async function deadCount(kind: string, reason: string): Promise<number> {
+  const { values } = await metrics.jobsDeadTotal.get();
+  return values.find((v) => v.labels.kind === kind && v.labels.reason === reason)?.value ?? 0;
+}
+
+async function claimObservations(): Promise<{ count: number; sum: number }> {
+  const { values } = await metrics.jobsClaimSeconds.get();
+  const pick = (name: string): number => values.find((v) => v.metricName === name)?.value ?? 0;
+  return { count: pick('jobs_claim_seconds_count'), sum: pick('jobs_claim_seconds_sum') };
+}
+
+function linesFor(jobId: string, level: number): Line[] {
+  return logs.lines().filter((l) => l['level'] === level && l['job_id'] === jobId);
+}
+
+function deadLines(jobId: string): Line[] {
+  return linesFor(jobId, PINO_ERROR).filter((l) => l['msg'] === DEAD_LINE_MSG);
+}
+
+function expectOneDeadLine(
+  jobId: string,
+  want: { job_kind: string; dedupe_key: string; reason: string; run_id?: string },
+): void {
+  const lines = deadLines(jobId);
+  expect(lines).toHaveLength(1);
+  const line = required(lines[0], `the dead line for ${jobId}`);
+  expect(line).toMatchObject({ level: PINO_ERROR, job_id: jobId, ...want });
+  // run_id appears only when the envelope has one.
+  expect(Object.hasOwn(line, 'run_id')).toBe(want.run_id !== undefined);
+}
+
+class LeaseLost extends Error {}
+
+// complete first, as the result transaction must, then a state write that only the holder keeps.
+async function completeWithMarker(ctx: JobContext, marker: string): Promise<FencedResult> {
+  try {
+    return await withTx(tdb.db, async (tx: Tx) => {
+      const result = await complete(tx, leaseOf(ctx.job), ctx.clock.now());
+      await sqlOf(tx)
+        .insertInto('contacts')
+        .values({
+          id: randomUUID(),
+          platform: 'instagram',
+          account_id: ACCT_A,
+          igsid: marker,
+          last_inbound_at: null,
+        })
+        .execute();
+      if (result === 'lease_lost') throw new LeaseLost(`lease lost for ${ctx.job.id}`);
+      return result;
+    });
+  } catch (err) {
+    if (err instanceof LeaseLost) return 'lease_lost';
+    throw err;
+  }
+}
+
+async function markers(): Promise<string[]> {
+  const rows = await tdb.sql.selectFrom('contacts').select('igsid').execute();
+  return rows.map((r) => r.igsid).toSorted();
+}
+
+// A pool whose clients record when each claim statement is sent (monotonic stopwatch) and can
+// fail it with a given error, standing in for a database outage during claim.
+function claimRecordingDb(): {
+  db: Db;
+  claimTimesMs: number[];
+  elapsedMs: () => number;
+  failClaims: (err: Error | null) => void;
+} {
+  const claimTimesMs: number[] = [];
+  const sw = startStopwatch();
+  let failure: Error | null = null;
+  const pool = new pg.Pool({ connectionString: tdb.url });
+  pool.on('connect', (client) => {
+    // client.query is a set of overloads; the wrapper only needs its (text, values) promise form.
+    const query = client.query.bind(client) as unknown as (
+      text: unknown,
+      values?: unknown,
+    ) => unknown;
+    client.query = ((text: unknown, values?: unknown) => {
+      if (typeof text === 'string' && /skip\s+locked/i.test(text)) {
+        claimTimesMs.push(sw.elapsedMs());
+        if (failure !== null) return Promise.reject(failure);
+      }
+      return query(text, values);
+    }) as unknown as typeof client.query;
+  });
+  return {
+    db: createDb(pool),
+    claimTimesMs,
+    elapsedMs: () => sw.elapsedMs(),
+    failClaims: (err) => {
+      failure = err;
+    },
+  };
+}
+
+// Stops the loop before its pool goes away, so a failed wait is not buried under claim errors.
+async function drainThenDestroy(runner: Runner, db: Db): Promise<void> {
+  await runner.drain(5_000, 1_000);
+  await destroyDb(db);
+}
+
+class ClaimOutageError extends Error {
+  constructor() {
+    super('claim outage injected by the test');
+    this.name = 'ClaimOutageError';
+  }
+}
+
+function gaps(times: readonly number[]): number[] {
+  return times.slice(1).map((t, i) => t - required(times[i], `claim time ${String(i)}`));
+}
+
+describe(`${ADR_0001_FENCING}`, () => {
+  it('a worker blocked past its lease cannot commit: the reclaiming worker completes and the stale complete returns lease_lost', async () => {
+    const id = await enqueueJob('process_inbox');
+    const blocked = gate();
+    let staleStarted = false;
+    const staleResults: FencedResult[] = [];
+    const stale = runnerWith({
+      process_inbox: async (ctx) => {
+        staleStarted = true;
+        await blocked.opened;
+        staleResults.push(await completeWithMarker(ctx, 'stale'));
+      },
+    });
+    const staleRun = track(stale.runOnce());
+    await until(() => staleStarted, 'the first handler to start');
+
+    clock.advance(LEASE_MS + 1);
+    const freshResults: FencedResult[] = [];
+    const fresh = runnerWith({
+      process_inbox: async (ctx) => {
+        freshResults.push(await completeWithMarker(ctx, 'fresh'));
+      },
+    });
+    expect(await fresh.runOnce()).toBe(1);
+    blocked.open();
+    await staleRun;
+
+    expect(freshResults).toEqual(['ok']);
+    expect(staleResults).toEqual(['lease_lost']);
+    expect(await jobRow(id)).toMatchObject({
+      status: 'done',
+      attempts: 2,
+      finished_at: clock.now(),
+    });
+    expect(await markers()).toEqual(['fresh']);
+  });
+
+  it('a heartbeat returning 0 rows aborts the job through its signal before the simulated platform call', async () => {
+    const id = await enqueueJob('process_inbox');
+    const stolen = gate();
+    let signal: AbortSignal | undefined;
+    let platformCalls = 0;
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          signal = ctx.signal;
+          await stolen.opened;
+          // Simulated work: the abort cancels the wait, otherwise the platform call comes at its end.
+          await delay(3_000, undefined, { signal: ctx.signal }).catch((err: unknown) => {
+            if (!ctx.signal.aborted) throw err;
+          });
+          if (ctx.signal.aborted) return;
+          platformCalls += 1;
+        },
+      },
+      { heartbeatMs: FAST_HEARTBEAT_MS },
+    );
+    const run = track(runner.runOnce());
+    await until(() => signal !== undefined, 'the handler to start');
+
+    // Heartbeats with the current token succeed and must not abort the job.
+    await delay(FAST_HEARTBEAT_MS * 5);
+    expect(required(signal, 'the job signal').aborted).toBe(false);
+
+    await stealLease(id);
+    stolen.open();
+    await run;
+
+    expect(required(signal, 'the job signal').aborted).toBe(true);
+    expect(platformCalls).toBe(0);
+  });
+});
+
+describe(`${ADR_0001_LEASE}`, () => {
+  it("a running job's heartbeat moves lease_until to the Clock's now + leaseMs", async () => {
+    const id = await enqueueJob('process_inbox');
+    const hold = gate();
+    let started = false;
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          started = true;
+          await hold.opened;
+          await completeJob(ctx);
+        },
+      },
+      { heartbeatMs: FAST_HEARTBEAT_MS },
+    );
+    const run = track(runner.runOnce());
+    await until(() => started, 'the handler to start');
+
+    clock.advance(45_000);
+    const expected = at(clock.now(), LEASE_MS).getTime();
+    await until(
+      async () => (await jobRow(id)).lease_until?.getTime() === expected,
+      'a heartbeat to extend the lease from the advanced clock',
+    );
+    hold.open();
+    await run;
+
+    expect((await jobRow(id)).status).toBe('done');
+  });
+});
+
+describe(`${ADR_0001_WALL_CAP}`, () => {
+  it('a handler that ignores its signal is aborted at wallCapMs, stops heartbeating and is reclaimed once the lease expires', async () => {
+    const wallCapMs = 150;
+    const id = await enqueueJob('process_inbox');
+    const hold = gate();
+    let signal: AbortSignal | undefined;
+    let abortedAfterMs: number | undefined;
+    const capped = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          const sw = startStopwatch();
+          signal = ctx.signal;
+          ctx.signal.addEventListener('abort', () => {
+            abortedAfterMs = sw.elapsedMs();
+          });
+          await hold.opened;
+        },
+      },
+      { wallCapMs, heartbeatMs: FAST_HEARTBEAT_MS },
+    );
+    const run = track(capped.runOnce());
+    await until(() => signal?.aborted === true, 'the wall cap to abort the handler');
+
+    expect(required(abortedAfterMs, 'the abort time')).toBeGreaterThanOrEqual(wallCapMs * 0.8);
+    clock.advance(LEASE_MS + 1);
+    // Several heartbeat periods: a heartbeat still running would push lease_until past the clock.
+    await delay(FAST_HEARTBEAT_MS * 5);
+    const reclaimed: ClaimedJob[] = [];
+    const second = runnerWith({
+      process_inbox: async (ctx) => {
+        reclaimed.push(ctx.job);
+        await completeJob(ctx);
+      },
+    });
+
+    expect(await second.runOnce()).toBe(1);
+    expect(reclaimed.map((j) => ({ id: j.id, attempts: j.attempts }))).toEqual([
+      { id, attempts: 2 },
+    ]);
+    expect((await jobRow(id)).status).toBe('done');
+    hold.open();
+    await run;
+  });
+});
+
+describe(`${ADR_0004_CONCURRENCY}`, () => {
+  it('with concurrency 2, never more than 2 handlers run at once and every queued job runs', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 6; i++) ids.push(await enqueueJob('process_inbox'));
+    let running = 0;
+    let peak = 0;
+    const done = new Set<string>();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          running += 1;
+          peak = Math.max(peak, running);
+          try {
+            await delay(40);
+            await completeJob(ctx);
+            done.add(ctx.job.id);
+          } finally {
+            running -= 1;
+          }
+        },
+      },
+      { concurrency: 2 },
+    );
+
+    runner.start();
+    await until(() => done.size === ids.length, 'all six jobs to run');
+
+    expect(peak).toBe(2);
+    expect([...done].toSorted()).toEqual(ids.toSorted());
+  });
+
+  it('with concurrency 2 and both handlers held, the other jobs stay queued and unclaimed', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) ids.push(await enqueueJob('process_inbox'));
+    const hold = gate();
+    const started: string[] = [];
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          started.push(ctx.job.id);
+          await hold.opened;
+          await completeJob(ctx);
+        },
+      },
+      { concurrency: 2 },
+    );
+
+    runner.start();
+    await until(() => started.length === 2, 'two handlers to start');
+    // Several poll periods: a loop that claims beyond its free slots would lease more jobs here.
+    await delay(POLL_MAX_MS * 4);
+
+    expect(started).toHaveLength(2);
+    for (const id of ids.filter((i) => !started.includes(i))) {
+      expect(await jobRow(id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        lease_token: null,
+        lease_until: null,
+      });
+    }
+    hold.open();
+    await until(
+      async () => (await Promise.all(ids.map(jobRow))).every((r) => r.status === 'done'),
+      'all four jobs to run once slots free up',
+    );
+  });
+
+  it('runOnce runs one claimed batch to completion and returns how many jobs ran', async () => {
+    const ids = [
+      await enqueueJob('process_inbox'),
+      await enqueueJob('wait_timeout'),
+      await enqueueJob('retention_sweep'),
+    ];
+    const runner = runnerWith({
+      process_inbox: completing,
+      wait_timeout: completing,
+      retention_sweep: completing,
+    });
+
+    expect(await runner.runOnce()).toBe(3);
+    for (const id of ids) expect((await jobRow(id)).status).toBe('done');
+    expect(await runner.runOnce()).toBe(0);
+  });
+
+  const INVALID_DEPS: Array<{ what: string; patch: Partial<Omit<RunnerDeps, 'handlers'>> }> = [
+    { what: 'concurrency 0', patch: { concurrency: 0 } },
+    { what: 'leaseMs 0', patch: { leaseMs: 0 } },
+    { what: 'heartbeatMs 0', patch: { heartbeatMs: 0 } },
+    { what: 'wallCapMs 0', patch: { wallCapMs: 0 } },
+    { what: 'a NaN wallCapMs', patch: { wallCapMs: Number.NaN } },
+    { what: 'pollMaxMs below pollMinMs', patch: { pollMinMs: 100, pollMaxMs: 50 } },
+  ];
+
+  it.each(INVALID_DEPS)('createRunner rejects $what with a RangeError', ({ patch }) => {
+    expect(() => runnerWith({ process_inbox: completing }, patch)).toThrow(RangeError);
+  });
+});
+
+describe(`${ADR_0001_POLL}`, () => {
+  it('a claim that returns work is followed by another claim at once; an empty one waits pollMinMs', async () => {
+    const pollMinMs = 1_000;
+    await enqueueJob('process_inbox');
+    const { db, claimTimesMs } = claimRecordingDb();
+    // The handler holds until the claims are recorded, so no completion can wake the loop early.
+    const hold = gate();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          await hold.opened;
+          await completeJob(ctx);
+        },
+      },
+      { db, pollMinMs, pollMaxMs: 4 * pollMinMs },
+    );
+    try {
+      runner.start();
+      await until(() => claimTimesMs.length >= 3, 'three claims');
+    } finally {
+      hold.open();
+      await drainThenDestroy(runner, db);
+    }
+
+    // Claim 1 takes the one job, claim 2 follows at once and finds nothing, claim 3 waits.
+    // A loop that also slept after work would wait at least pollMinMs; 3/4 of it leaves headroom.
+    const [afterWork, afterEmpty] = gaps(claimTimesMs);
+    expect(required(afterWork, 'the gap after the claim with work')).toBeLessThan(pollMinMs * 0.75);
+    expect(required(afterEmpty, 'the gap after the empty claim')).toBeGreaterThanOrEqual(
+      pollMinMs - 5,
+    );
+  });
+
+  it('idle, the claim interval doubles from pollMinMs and levels off at pollMaxMs', async () => {
+    const pollMinMs = 25;
+    const pollMaxMs = 400;
+    const { db, claimTimesMs } = claimRecordingDb();
+    const runner = runnerWith({ process_inbox: completing }, { db, pollMinMs, pollMaxMs });
+    try {
+      runner.start();
+      // 25 + 50 + 100 + 200 + 400 * 4 ms of polling: four intervals at the cap.
+      await until(() => claimTimesMs.length >= 9, 'nine idle claims');
+    } finally {
+      await drainThenDestroy(runner, db);
+    }
+
+    // Timers never fire early, so each interval is at least its step of the doubling schedule.
+    const intervals = gaps(claimTimesMs).slice(0, 8);
+    intervals.forEach((g, i) => {
+      const step = Math.min(pollMinMs * 2 ** i, pollMaxMs);
+      expect(g, `idle interval ${String(i)}`).toBeGreaterThanOrEqual(step - 5);
+      // Loose enough for a slow claim; growth past the cap reaches 4 * pollMaxMs by interval 6.
+      expect(g, `idle interval ${String(i)}`).toBeLessThan(3 * pollMaxMs);
+    });
+    // The median of the four capped intervals ignores one latency spike; doubling past the cap
+    // puts it at 2 * pollMaxMs or more.
+    const capped = intervals.slice(4).toSorted((a, b) => a - b);
+    const median =
+      (required(capped[1], 'capped interval 1') + required(capped[2], 'capped interval 2')) / 2;
+    expect(median).toBeLessThan(1.5 * pollMaxMs);
+    // Starting at the cap instead of pollMinMs would make the first interval about pollMaxMs.
+    expect(required(intervals[0], 'the first idle interval')).toBeLessThan(pollMaxMs * 0.75);
+  });
+
+  it('after work arrives, the idle backoff starts again from pollMinMs instead of staying at pollMaxMs', async () => {
+    const pollMinMs = 25;
+    const pollMaxMs = 800;
+    const { db, claimTimesMs, elapsedMs } = claimRecordingDb();
+    let ran = 0;
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          ran += 1;
+          await completeJob(ctx);
+        },
+      },
+      { db, pollMinMs, pollMaxMs },
+    );
+    let enqueuedAtMs = Number.POSITIVE_INFINITY;
+    const firstClaimAfterEnqueue = (): number => claimTimesMs.findIndex((t) => t > enqueuedAtMs);
+    try {
+      runner.start();
+      // 25 + 50 + 100 + 200 + 400 ms: the loop now sleeps pollMaxMs between empty claims.
+      await until(() => claimTimesMs.length >= 6, 'the idle backoff to reach the cap');
+      await enqueueJob('process_inbox');
+      enqueuedAtMs = elapsedMs();
+      await until(() => ran === 1, 'the job to run');
+      await until(() => {
+        const k = firstClaimAfterEnqueue();
+        return k >= 0 && claimTimesMs.length >= k + 3;
+      }, 'two claims after the one that took the job');
+    } finally {
+      await drainThenDestroy(runner, db);
+    }
+
+    // The first claim sent after the enqueue commits takes the job; the next one finds nothing.
+    const k = firstClaimAfterEnqueue();
+    // A loop stuck at the cap waits at least pollMaxMs for either gap; 3/4 of it leaves headroom.
+    const [afterWork, afterEmpty] = gaps(claimTimesMs.slice(k, k + 3));
+    expect(required(afterWork, 'the gap after the claim with work')).toBeLessThan(pollMaxMs * 0.75);
+    const idleAgain = required(afterEmpty, 'the gap after the next empty claim');
+    expect(idleAgain).toBeGreaterThanOrEqual(pollMinMs - 5);
+    expect(idleAgain).toBeLessThan(pollMaxMs * 0.75);
+  });
+
+  it('a rejected claim is logged at error with the error name, backs off and keeps polling; a valid job runs once claims work again', async () => {
+    const id = await enqueueJob('process_inbox');
+    const ran: string[] = [];
+    const { db, failClaims } = claimRecordingDb();
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          ran.push(ctx.job.id);
+          await completeJob(ctx);
+        },
+      },
+      { db, pollMinMs: 20, pollMaxMs: 100 },
+    );
+    let rejectedClaims: Line[];
+    try {
+      failClaims(new ClaimOutageError());
+      runner.start();
+      await delay(600);
+      rejectedClaims = logs.lines().filter((l) => l['level'] === PINO_ERROR);
+      failClaims(null);
+      await until(() => ran.includes(id), 'the valid job to run once claims work again');
+      await until(async () => (await jobRow(id)).status === 'done', 'the job to complete');
+    } finally {
+      await drainThenDestroy(runner, db);
+    }
+
+    // Kept polling but backed off: a hot loop, or one stuck at pollMinMs, logs far more in 600 ms.
+    expect(rejectedClaims.length).toBeGreaterThanOrEqual(2);
+    expect(rejectedClaims.length).toBeLessThanOrEqual(15);
+    for (const line of rejectedClaims) {
+      expect(line).toMatchObject({ level: PINO_ERROR, err_name: 'ClaimOutageError' });
+    }
+  });
+});
+
+describe(`${ADR_0001_CLAIM_SECONDS}`, () => {
+  it('each claim adds one jobs_claim_seconds observation, measured in seconds', async () => {
+    await enqueueJob('process_inbox');
+    const before = await claimObservations();
+    const { db, claimTimesMs } = claimRecordingDb();
+    const sw = startStopwatch();
+    const runner = runnerWith({ process_inbox: completing }, { db });
+    try {
+      runner.start();
+      await until(() => claimTimesMs.length >= 5, 'five claims');
+    } finally {
+      await drainThenDestroy(runner, db);
+    }
+    const elapsedSeconds = sw.elapsedMs() / 1_000;
+    const after = await claimObservations();
+
+    // Holds because drain waits for a claim already in flight before it resolves.
+    expect(after.count - before.count).toBe(claimTimesMs.length);
+    // Claims ran inside the window, so their summed seconds cannot exceed it; milliseconds would.
+    expect(after.sum - before.sum).toBeGreaterThan(0);
+    expect(after.sum - before.sum).toBeLessThanOrEqual(elapsedSeconds);
+  });
+});
+
+describe(`${DESIGN_DRAIN}`, () => {
+  it('drain stops claiming and waits for a running handler that finishes before the abort margin', async () => {
+    const id = await enqueueJob('process_inbox');
+    const hold = gate();
+    let started = false;
+    let abortedAtEnd: boolean | undefined;
+    const { db, claimTimesMs, elapsedMs } = claimRecordingDb();
+    let drainCalledAtMs: number;
+    let drainMs: number;
+    const runner = runnerWith(
+      {
+        process_inbox: async (ctx) => {
+          started = true;
+          await hold.opened;
+          await completeJob(ctx);
+          // Read before returning: the runner may abort the controller afterwards as cleanup.
+          abortedAtEnd = ctx.signal.aborted;
+        },
+      },
+      { db },
+    );
+    try {
+      runner.start();
+      await until(() => started, 'the handler to start');
+
+      drainCalledAtMs = elapsedMs();
+      const draining = track(runner.drain(3_000, 1_000));
+      // Several idle poll periods while the handler holds: a loop still polling would claim here.
+      await delay(300);
+      hold.open();
+      await draining;
+      drainMs = elapsedMs() - drainCalledAtMs;
+    } finally {
+      // Reached early only when a wait failed; on success the second drain is a no-op.
+      hold.open();
+      await drainThenDestroy(runner, db);
+    }
+
+    // A claim already sent when drain was called may still land just after it.
+    expect(claimTimesMs.filter((t) => t > drainCalledAtMs + 50)).toEqual([]);
+    expect(drainMs).toBeLessThan(2_000);
+    expect(abortedAtEnd).toBe(false);
+    expect((await jobRow(id)).status).toBe('done');
+  });
+
+  it('drain aborts a cooperating handler at timeoutMs - abortMarginMs, which records its outcome before drain resolves', async () => {
+    const timeoutMs = 800;
+    const marginMs = 300;
+    const id = await enqueueJob('process_inbox');
+    let started = false;
+    let abortedAtMs: number | undefined;
+    const sw = startStopwatch();
+    const runner = runnerWith({
+      process_inbox: async (ctx) => {
+        started = true;
+        await aborted(ctx.signal);
+        abortedAtMs = sw.elapsedMs();
+        // Stands for recording the attempt `unknown` instead of leaving it in flight.
+        await completeWithMarker(ctx, 'recorded-on-abort');
+      },
+    });
+    runner.start();
+    await until(() => started, 'the handler to start');
+
+    const drainCalledAtMs = sw.elapsedMs();
+    await runner.drain(timeoutMs, marginMs);
+    const drainMs = sw.elapsedMs() - drainCalledAtMs;
+
+    const abortAt = required(abortedAtMs, 'the abort time') - drainCalledAtMs;
+    expect(abortAt).toBeGreaterThanOrEqual(timeoutMs - marginMs - 5);
+    expect(abortAt).toBeLessThan(timeoutMs);
+    // The handler returns right after the abort, so drain need not run to its timeout.
+    expect(drainMs).toBeLessThan(timeoutMs);
+    expect(await markers()).toEqual(['recorded-on-abort']);
+    expect((await jobRow(id)).status).toBe('done');
+  });
+
+  it('drain resolves by timeoutMs even when the handler ignores its abort', async () => {
+    const timeoutMs = 600;
+    const id = await enqueueJob('process_inbox');
+    const hold = gate();
+    let signal: AbortSignal | undefined;
+    const runner = runnerWith({
+      process_inbox: async (ctx) => {
+        signal = ctx.signal;
+        await hold.opened;
+      },
+    });
+    runner.start();
+    await until(() => signal !== undefined, 'the handler to start');
+
+    const sw = startStopwatch();
+    await runner.drain(timeoutMs, 200);
+    const drainMs = sw.elapsedMs();
+
+    expect(drainMs).toBeGreaterThanOrEqual(timeoutMs - 5);
+    // Loose on purpose: it only rules out a drain that waits on past its timeout.
+    expect(drainMs).toBeLessThan(2 * timeoutMs);
+    expect(required(signal, 'the job signal').aborted).toBe(true);
+    // Unfinished work is left to lease expiry.
+    expect((await jobRow(id)).status).toBe('running');
+  });
+});
+
+describe(`${ADR_0001_FAIL}`, () => {
+  it('a throwing handler is failed with "<name>: <message>" cut to 500 characters; the log names the error but never its message or the payload', async () => {
+    const messageSentinel = 'm-sentinel-41d2';
+    const message = `${messageSentinel} ${'x'.repeat(600)}`;
+    const id = await enqueueJob('process_inbox', { body: { inboxEventId: PAYLOAD_SENTINEL } });
+    const runner = runnerWith({ process_inbox: () => Promise.reject(new TypeError(message)) });
+
+    expect(await runner.runOnce()).toBe(1);
+
+    const row = await jobRow(id);
+    expect(row).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+      last_error: `TypeError: ${message}`.slice(0, 500),
+      lease_token: null,
+      lease_until: null,
+    });
+    expect(row.last_error).toHaveLength(500);
+    const throwLine = linesFor(id, PINO_ERROR).find((l) =>
+      JSON.stringify(l).includes('"TypeError"'),
+    );
+    expect(required(throwLine, 'an error line naming TypeError')).toMatchObject({
+      job_id: id,
+      job_kind: 'process_inbox',
+    });
+    expect(logs.raw()).not.toContain(messageSentinel);
+    expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+  });
+
+  it('a handler that throws a non-Error value is failed with a string message cut to 500 characters, never logged', async () => {
+    const valueSentinel = 'v-sentinel-8c3e';
+    const thrown = `${valueSentinel} ${'y'.repeat(600)}`;
+    const id = await enqueueJob('process_inbox');
+    // Untyped code or a library may reject with a bare string.
+    const runner = runnerWith({ process_inbox: () => Promise.reject(thrown) });
+
+    expect(await runner.runOnce()).toBe(1);
+
+    const row = await jobRow(id);
+    expect(row).toMatchObject({ status: 'queued', attempts: 1, lease_token: null });
+    expect(typeof row.last_error).toBe('string');
+    expect(row.last_error).toHaveLength(500);
+    expect(linesFor(id, PINO_ERROR).length).toBeGreaterThanOrEqual(1);
+    expect(logs.raw()).not.toContain(valueSentinel);
+  });
+
+  it('fail rejecting for a hookless send kind at max_attempts is logged at error; the job stays running and other jobs keep running', async () => {
+    const max = KIND_SPECS.send_retry_prompt.maxAttempts;
+    const sendId = await enqueueJob('send_retry_prompt', {
+      envelope: { waitId: 'w-1', accountId: ACCT_A },
+    });
+    await setAttempts(sendId, max - 1);
+    const otherId = await enqueueJob('process_inbox');
+    const before = await deadCount('send_retry_prompt', 'max_attempts');
+    const runner = runnerWith({
+      send_retry_prompt: () => Promise.reject(new Error('send failed')),
+      process_inbox: completing,
+    });
+
+    runner.start();
+    await until(async () => (await jobRow(otherId)).status === 'done', 'the other job to run');
+    await until(
+      () => linesFor(sendId, PINO_ERROR).length >= 2,
+      'the throw and the rejected fail to be logged',
+    );
+    const laterId = await enqueueJob('process_inbox');
+    await until(
+      async () => (await jobRow(laterId)).status === 'done',
+      'a job enqueued afterwards to run',
+    );
+
+    expect(await jobRow(sendId)).toMatchObject({
+      status: 'running',
+      attempts: max,
+      last_error: null,
+      finished_at: null,
+    });
+    expect((await jobRow(sendId)).lease_token).not.toBeNull();
+    for (const line of linesFor(sendId, PINO_ERROR)) {
+      expect(line).toMatchObject({ job_kind: 'send_retry_prompt' });
+    }
+    expect(deadLines(sendId)).toEqual([]);
+    expect(await deadCount('send_retry_prompt', 'max_attempts')).toBe(before);
+  });
+
+  it("a lease_lost result from fail is logged at warn and leaves the reclaiming worker's lease alone", async () => {
+    const id = await enqueueJob('process_inbox');
+    const hold = gate();
+    let started = false;
+    const runner = runnerWith({
+      process_inbox: async () => {
+        started = true;
+        await hold.opened;
+        throw new Error('too late');
+      },
+    });
+    const run = track(runner.runOnce());
+    await until(() => started, 'the handler to start');
+
+    const thief = await stealLease(id);
+    hold.open();
+    await run;
+
+    expect(await jobRow(id)).toMatchObject({
+      status: 'running',
+      attempts: 1,
+      lease_token: thief,
+      last_error: null,
+    });
+    const leaseLostLines = linesFor(id, PINO_WARN).filter(
+      (l) => typeof l['msg'] === 'string' && /lease[ _]lost/i.test(l['msg']),
+    );
+    expect(leaseLostLines).toEqual([expect.objectContaining({ job_kind: 'process_inbox' })]);
+    expect(deadLines(id)).toEqual([]);
+  });
+});
+
+describe(`${ADR_0001_DEAD_LINE}`, () => {
+  const DEAD_CASES: Array<{
+    what: string;
+    kind: JobKind;
+    body: unknown;
+    envelope: JobEnvelope;
+    runId?: string;
+    hooked: boolean;
+  }> = [
+    {
+      what: 'an execute_step job with a run_id',
+      kind: 'execute_step',
+      body: { runId: 'r-dead-1', cursorSeq: 0 },
+      envelope: { runId: 'r-dead-1', accountId: ACCT_A },
+      runId: 'r-dead-1',
+      hooked: true,
+    },
+    {
+      what: 'a process_inbox job without a run_id',
+      kind: 'process_inbox',
+      body: { inboxEventId: 'ev-dead' },
+      envelope: { accountId: ACCT_A },
+      hooked: false,
+    },
+  ];
+
+  it.each(DEAD_CASES)(
+    'when fail moves $what to dead, the runner logs one "job dead" line and jobs_dead_total moves once',
+    async ({ kind, body, envelope, runId, hooked }) => {
+      const max = KIND_SPECS[kind].maxAttempts;
+      const id = await enqueueJob(kind, { body, envelope });
+      await setAttempts(id, max - 1);
+      const before = await deadCount(kind, 'max_attempts');
+      const runner = runnerWith(only(kind, () => Promise.reject(new Error('boom'))));
+
+      expect(await runner.runOnce()).toBe(1);
+
+      const row = await jobRow(id);
+      expect(row).toMatchObject({ status: 'dead', attempts: max, last_error: 'Error: boom' });
+      expect(await deadCount(kind, 'max_attempts')).toBe(before + 1);
+      expectOneDeadLine(id, {
+        job_kind: kind,
+        dedupe_key: required(row.dedupe_key, 'the dedupe key'),
+        reason: 'max_attempts',
+        ...(runId === undefined ? {} : { run_id: runId }),
+      });
+      // Only execute_step has a hook in this file; it ran inside the marking transaction.
+      expect(hookCalls.map((c) => ({ id: c.job.id, statusInTx: c.statusInTx }))).toEqual(
+        hooked ? [{ id, statusInTx: 'dead' }] : [],
+      );
+    },
+  );
+
+  it('a reclaimed job already at max_attempts goes dead at claim, never reaches its handler and is logged once', async () => {
+    const max = KIND_SPECS.process_inbox.maxAttempts;
+    const id = await enqueueJob('process_inbox');
+    // Stands for a worker that died holding the job on its last attempt; the lease has expired.
+    await tdb.sql
+      .updateTable('jobs')
+      .set({ status: 'running', attempts: max, lease_token: randomUUID(), lease_until: at(T0, -1) })
+      .where('id', '=', id)
+      .execute();
+    const before = await deadCount('process_inbox', 'max_attempts');
+    const seen: string[] = [];
+    const runner = runnerWith({
+      process_inbox: async (ctx) => {
+        seen.push(ctx.job.id);
+        await completeJob(ctx);
+      },
+    });
+
+    expect(await runner.runOnce()).toBe(0);
+
+    expect(seen).toEqual([]);
+    const row = await jobRow(id);
+    expect(row).toMatchObject({ status: 'dead', attempts: max });
+    expect(await deadCount('process_inbox', 'max_attempts')).toBe(before + 1);
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: required(row.dedupe_key, 'the dedupe key'),
+      reason: 'max_attempts',
+    });
+  });
+
+  it('a malformed-envelope row goes dead with malformed_payload at claim, logged once, and a valid job in the same poll still runs', async () => {
+    const malformedId = await seedRaw({
+      kind: 'process_inbox',
+      payloadV: 1,
+      payload: { body: { inboxEventId: PAYLOAD_SENTINEL } },
+    });
+    const validId = await enqueueJob('process_inbox');
+    const before = await deadCount('process_inbox', 'malformed_payload');
+    const ran: string[] = [];
+    const runner = runnerWith({
+      process_inbox: async (ctx) => {
+        ran.push(ctx.job.id);
+        await completeJob(ctx);
+      },
+    });
+
+    expect(await runner.runOnce()).toBe(1);
+
+    expect(ran).toEqual([validId]);
+    expect((await jobRow(validId)).status).toBe('done');
+    expect(await jobRow(malformedId)).toMatchObject({ status: 'dead', attempts: 1 });
+    expect(await deadCount('process_inbox', 'malformed_payload')).toBe(before + 1);
+    expectOneDeadLine(malformedId, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${malformedId}`,
+      reason: 'malformed_payload',
+    });
+    expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+  });
+});
+
+describe(`${ADR_0001_UNKNOWN}`, () => {
+  // An unknown kind cannot be stored (jobs_kind_check); a kind with no handler is its runtime twin.
+  const RELEASE_CASES: Array<{ what: string; kind: JobKind; payloadV: number; body: unknown }> = [
+    {
+      what: 'a payload_v with no schema',
+      kind: 'process_inbox',
+      payloadV: 7,
+      body: { inboxEventId: 'ev-1' },
+    },
+    {
+      what: 'a body that fails its schema',
+      kind: 'process_inbox',
+      payloadV: 1,
+      body: { inboxEventId: 'ev-1', extra: PAYLOAD_SENTINEL },
+    },
+    { what: 'a kind with no handler', kind: 'wait_timeout', payloadV: 1, body: { waitId: 'w-1' } },
+  ];
+
+  it.each(RELEASE_CASES)(
+    '$what is released with +5 min, logged at warn, not dead, and never reaches a handler',
+    async ({ kind, payloadV, body }) => {
+      const id = await seedRaw({
+        kind,
+        payloadV,
+        payload: { envelope: { accountId: ACCT_A }, body },
+      });
+      const deadBefore = await deadCount(kind, UNKNOWN_PAYLOAD_V);
+      const seen: string[] = [];
+      const runner = runnerWith({
+        process_inbox: async (ctx) => {
+          seen.push(ctx.job.id);
+          await completeJob(ctx);
+        },
+      });
+
+      // A released job never reaches a handler, so it does not count as run.
+      expect(await runner.runOnce()).toBe(0);
+
+      expect(seen).toEqual([]);
+      expect(await jobRow(id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        run_at: at(T0, RELEASE_DELAY_MS),
+        first_released_at: T0,
+        lease_token: null,
+        lease_until: null,
+      });
+      expect(linesFor(id, PINO_WARN).length).toBeGreaterThanOrEqual(1);
+      expect(deadLines(id)).toEqual([]);
+      expect(await deadCount(kind, UNKNOWN_PAYLOAD_V)).toBe(deadBefore);
+      expect(logs.raw()).not.toContain(PAYLOAD_SENTINEL);
+    },
+  );
+
+  it('released again more than 24 h after the first release, the job goes dead with unknown_payload_v, logs one dead line and shows in listDead', async () => {
+    const id = await seedRaw({
+      kind: 'process_inbox',
+      payloadV: 7,
+      payload: { envelope: { runId: 'r-unknown', accountId: ACCT_A }, body: {} },
+    });
+    const runner = runnerWith({ process_inbox: completing });
+    await runner.runOnce();
+    expect((await jobRow(id)).first_released_at).toEqual(T0);
+    clock.set(at(T0, DAY_MS + 1));
+    const deadAt = clock.now();
+    const before = await deadCount('process_inbox', UNKNOWN_PAYLOAD_V);
+
+    await runner.runOnce();
+
+    expect(await jobRow(id)).toMatchObject({
+      status: 'dead',
+      last_error: UNKNOWN_PAYLOAD_V,
+      finished_at: deadAt,
+    });
+    expect(await deadCount('process_inbox', UNKNOWN_PAYLOAD_V)).toBe(before + 1);
+    expectOneDeadLine(id, {
+      job_kind: 'process_inbox',
+      dedupe_key: `seed:${id}`,
+      run_id: 'r-unknown',
+      reason: UNKNOWN_PAYLOAD_V,
+    });
+    const listed = await withTx(tdb.db, (tx) => listDead(tx, ACCT_A, { limit: 10 }));
+    expect(listed).toEqual([expect.objectContaining({ id, lastError: UNKNOWN_PAYLOAD_V })]);
+  });
+
+  it('a successful handling after a release clears first_released_at', async () => {
+    const id = await enqueueJob('wait_timeout');
+    const noHandler = runnerWith({ process_inbox: completing });
+    await noHandler.runOnce();
+    expect((await jobRow(id)).first_released_at).toEqual(T0);
+    clock.advance(RELEASE_DELAY_MS);
+    const seen: Array<Date | null> = [];
+    const handling = runnerWith({
+      wait_timeout: async (ctx) => {
+        seen.push(ctx.job.firstReleasedAt);
+        await completeJob(ctx);
+      },
+    });
+
+    expect(await handling.runOnce()).toBe(1);
+
+    expect(seen).toEqual([T0]);
+    expect(await jobRow(id)).toMatchObject({ status: 'done', first_released_at: null });
+  });
+
+  it('previous-release v1 fixtures of every kind parse and reach their handler with the parsed body', async () => {
+    const ids: string[] = [];
+    for (const kind of JOB_KINDS) ids.push(await enqueueJob(kind));
+    const seen: Array<{ kind: string; payloadV: number; body: unknown }> = [];
+    const recording: JobHandler = async (ctx) => {
+      seen.push({ kind: ctx.job.kind, payloadV: ctx.job.payloadV, body: ctx.body });
+      await completeJob(ctx);
+    };
+    const handlers: RunnerDeps['handlers'] = {};
+    for (const kind of JOB_KINDS) handlers[kind] = recording;
+    const runner = runnerWith(handlers);
+
+    // Nine kinds at concurrency 4 take three batches; the bound stops a runner that never drains.
+    for (let batch = 0; batch < 10; batch++) {
+      if ((await runner.runOnce()) === 0) break;
+    }
+
+    const byKind = (a: { kind: string }, b: { kind: string }): number =>
+      a.kind.localeCompare(b.kind);
+    expect(seen.toSorted(byKind)).toEqual(
+      JOB_KINDS.map((kind) => ({ kind, payloadV: 1, body: V1_FIXTURES[kind] })).toSorted(byKind),
+    );
+    for (const id of ids) expect((await jobRow(id)).status).toBe('done');
+  });
+});
+
+describe(`${ADR_0006_LOG_CONTEXT}`, () => {
+  const CONTEXT_CASES: Array<{
+    what: string;
+    kind: JobKind;
+    envelope: JobEnvelope;
+    want: (id: string) => LogFields;
+  }> = [
+    {
+      what: 'run_id and account_id from the envelope',
+      kind: 'execute_step',
+      envelope: { runId: 'r-1', accountId: ACCT_A },
+      want: (id) => ({ job_id: id, job_kind: 'execute_step', run_id: 'r-1', account_id: ACCT_A }),
+    },
+    {
+      what: 'no run_id or account_id when the envelope has none',
+      kind: 'retention_sweep',
+      envelope: {},
+      want: (id) => ({ job_id: id, job_kind: 'retention_sweep' }),
+    },
+  ];
+
+  it.each(CONTEXT_CASES)(
+    'a handler runs with job_id, job_kind and $what in its log context',
+    async ({ kind, envelope, want }) => {
+      const id = await enqueueJob(kind, { envelope });
+      const fields: LogFields[] = [];
+      const contexts: JobContext[] = [];
+      const abortedAtEnd: boolean[] = [];
+      const runner = runnerWith(
+        only(kind, async (ctx) => {
+          fields.push(currentLogFields());
+          contexts.push(ctx);
+          await completeJob(ctx);
+          // Read before returning: the runner may abort the controller afterwards as cleanup.
+          abortedAtEnd.push(ctx.signal.aborted);
+        }),
+      );
+
+      expect(await runner.runOnce()).toBe(1);
+
+      // Strict, so a field passed as undefined counts as present.
+      expect(fields).toStrictEqual([want(id)]);
+      const ctx = required(contexts[0], 'the job context');
+      expect(ctx.job.id).toBe(id);
+      expect(ctx.clock).toBe(clock);
+      expect(abortedAtEnd).toStrictEqual([false]);
+    },
+  );
+});
