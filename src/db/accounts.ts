@@ -271,6 +271,20 @@ export async function takeToken(
   return { ok: false, reason: 'no_token', retryAt: new Date(nowMs + Number(row.refill_ms)) };
 }
 
+// SET reads the old row, so a bucket still at its 1996 zero start (empty, refilled at the old
+// pause end) follows a longer pause end instead of refilling during the extension.
+function zeroStartRefilledAt(bucket: Bucket, until: Date): RawBuilder<Date> {
+  const tokens = sql.ref(BUCKET_COLUMNS[bucket].tokens);
+  const refilledAt = sql.ref(BUCKET_COLUMNS[bucket].refilledAt);
+  return sql<Date>`CASE
+    WHEN ${tokens} = 0
+      AND ${refilledAt} = sends_paused_until
+      AND sends_paused_until < ${until}::timestamptz
+    THEN ${until}::timestamptz
+    ELSE ${refilledAt}
+  END`;
+}
+
 export async function pauseAccountUntil(
   tx: Tx,
   p: { accountId: string; until: Date; reason: string },
@@ -290,6 +304,8 @@ export async function pauseAccountUntil(
         THEN ${p.reason}::text
         ELSE paused_reason
       END`,
+      pr_refilled_at: zeroStartRefilledAt('pr', p.until),
+      send_refilled_at: zeroStartRefilledAt('send', p.until),
     })
     .where('platform', '=', PLATFORM)
     .where('account_id', '=', p.accountId)
