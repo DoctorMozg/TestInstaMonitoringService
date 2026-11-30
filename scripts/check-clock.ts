@@ -18,8 +18,10 @@ export type Violation = {
     | 'sql-now-literal'
     | 'kysely-fn-now'
     | 'date-now'
+    | 'date-call'
     | 'new-date'
     | 'performance-now'
+    | 'process-hrtime'
     | 'migration-time-default';
 };
 
@@ -27,21 +29,38 @@ type Pattern = { rule: Violation['rule']; re: RegExp };
 
 // Matches count in comments and strings too: blanking them needs a lexer, and a lexer slip fails open.
 const SQL_PATTERNS: readonly Pattern[] = [
-  // A preceding `.` is the Clock method or Date/performance; `now(): T` and `now() {` declare it.
+  // A preceding `.` is the Clock method or Date/performance; `now()` before `:` or `{` is left to
+  // the declaration rule below.
   { rule: 'sql-now', re: /(?<![\w$]|\.\s*)now\s*\(\s*\)(?!\s*(?::(?!:)|\{))/gi },
+  // The dot skip above must not exempt the schema-qualified built-in.
+  { rule: 'sql-now', re: /(?<![\w$])"?pg_catalog"?\s*\.\s*"?now"?\s*\(/gi },
+  // `now(): T` and `now() {` declare only where a member can start;
+  // elsewhere (`? await`, `case`) they call.
+  {
+    rule: 'sql-now',
+    re: /(?<![\w$]|\.\s*)(?<!(?:^|[{;,])\s*(?:(?:public|private|protected|static|async|abstract|override|readonly|declare|get|set)\s+)*#?)now\s*\(\s*\)(?=\s*(?::(?!:)|\{))/gim,
+  },
   { rule: 'sql-current-timestamp', re: /(?<![\w$])current_timestamp(?![\w$])/gi },
   { rule: 'sql-clock-timestamp', re: /(?<![\w$])clock_timestamp\s*\(/gi },
   { rule: 'sql-statement-timestamp', re: /(?<![\w$])statement_timestamp\s*\(/gi },
   { rule: 'sql-transaction-timestamp', re: /(?<![\w$])transaction_timestamp\s*\(/gi },
   { rule: 'sql-localtimestamp', re: /(?<![\w$])localtimestamp(?![\w$])/gi },
   { rule: 'sql-now-literal', re: /['"]now['"]\s*::/gi },
-  { rule: 'kysely-fn-now', re: /(?<![\w$])fn\s*(?:<[^()]*>)?\s*\(\s*['"]now['"]\s*[,)]/gi },
+  {
+    rule: 'kysely-fn-now',
+    re: /(?<![\w$])fn\s*(?:<[^()]*>)?\s*\(\s*[`'"]"?(?:pg_catalog"?\s*\.\s*"?)?now"?[`'"]\s*[,)]/gi,
+  },
 ];
 const HOST_TIME_PATTERNS: readonly Pattern[] = [
-  { rule: 'date-now', re: /(?<![\w$])Date\s*\.\s*now(?![\w$])/g },
+  { rule: 'date-now', re: /(?<![\w$])Date\s*\??\.\s*now(?![\w$])/g },
+  // Date() without `new` returns the current time as a string, whatever its arguments. The `new`
+  // skip looks past a receiver chain: `new globalThis.Date(x)` passes, `globalThis.Date()` fails.
+  { rule: 'date-call', re: /(?<![\w$])(?<!new\s+(?:[\w$]+\s*\??\.\s*)*)Date\s*\(/g },
   // Paren-less `new Date` also has no argument.
   { rule: 'new-date', re: /(?<![\w$])new\s+Date(?![\w$])(?!\s*\(\s*[^\s)])/g },
-  { rule: 'performance-now', re: /(?<![\w$])performance\s*\.\s*now(?![\w$])/g },
+  { rule: 'performance-now', re: /(?<![\w$])performance\s*\??\.\s*now(?![\w$])/g },
+  // startStopwatch is the monotonic source; hrtime() and hrtime.bigint() both bypass it.
+  { rule: 'process-hrtime', re: /(?<![\w$])process\s*\??\.\s*hrtime(?![\w$])/g },
 ];
 const DEFAULT_KEYWORD = /(?<![\w$])default(?![\w$])/gi;
 const CLOCK_READ =
@@ -135,9 +154,10 @@ const USAGE = [
   '',
   'Fails on Clock bypasses (ADR-0006 Time). Scans src/**/*.ts (test files included) and',
   'migrations/*.sql; tests/ and scripts/ are out of scope.',
-  '  src/**: SQL now(), current_timestamp, clock_timestamp(), statement_timestamp(),',
-  "    transaction_timestamp(), localtimestamp, 'now':: and Kysely fn('now'), any case;",
-  '    Date.now, new Date with no argument and performance.now outside src/clock/.',
+  '  src/**: SQL now() (pg_catalog.now() too), current_timestamp, clock_timestamp(),',
+  "    statement_timestamp(), transaction_timestamp(), localtimestamp, 'now':: and Kysely",
+  "    fn('now') in any quote style, any case; outside src/clock/: Date.now, Date(),",
+  '    new Date with no argument, performance.now and process.hrtime.',
   '  migrations/*.sql: a DEFAULT whose expression reads the database clock.',
   'The check is lexical: it matches these spellings anywhere, comments and strings included.',
   'Prints <file>:<line>: ... per violation and exits 1 if there is any.',

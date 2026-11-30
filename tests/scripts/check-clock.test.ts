@@ -102,6 +102,21 @@ describe(`${ADR_0006_TIME}`, () => {
   });
 });
 
+const CLOCK_TERNARY_SOURCE = [
+  "import type { Clock } from '#clock/clock';",
+  'export class Lease {',
+  '  readonly clock: Clock;',
+  '  constructor(clock: Clock) {',
+  '    this.clock = clock;',
+  '  }',
+  '  at(c: boolean): Date {',
+  '    return c ? this.clock.now() : new Date(0);',
+  '  }',
+  '}',
+  'export const pick = (c: boolean, clock: Clock) => (c ? clock.now() : clock?.now());',
+  '',
+].join('\n');
+
 describe(`${ADR_0006_TIME}: SQL and fn('now') forms in src/** (${ADR_0006_PRETTIER})`, () => {
   useFixtureCopy();
 
@@ -204,6 +219,142 @@ describe(`${ADR_0006_TIME}: SQL and fn('now') forms in src/** (${ADR_0006_PRETTI
       "import type { Eb, LongTimestampTypeName } from './eb.ts';\nexport const startedAtExpression = (eb: Eb) =>\n  eb.fn<LongTimestampTypeName>('now', [eb.ref('runs.id')]);\n",
       [{ file: B, line: 3, rule: 'kysely-fn-now' }],
     ],
+    [
+      'S17 pg_catalog.now() schema-qualified',
+      B,
+      KY + 'export const q = sql`select pg_catalog.now()`;\n',
+      [{ file: B, line: 2, rule: 'sql-now' }],
+    ],
+    [
+      'S18 pg_catalog . now ( ) with whitespace',
+      B,
+      KY + 'export const q = sql`select pg_catalog . now ( )`;\n',
+      [{ file: B, line: 2, rule: 'sql-now' }],
+    ],
+    [
+      'S19 PG_CATALOG.NOW() upper case',
+      B,
+      KY + 'export const q = sql`SELECT PG_CATALOG.NOW()`;\n',
+      [{ file: B, line: 2, rule: 'sql-now' }],
+    ],
+    [
+      'S20 "pg_catalog"."now"() quoted identifiers',
+      B,
+      KY + 'export const q = sql`select "pg_catalog"."now"()`;\n',
+      [{ file: B, line: 2, rule: 'sql-now' }],
+    ],
+    [
+      "S21 fn('pg_catalog.now') schema-qualified",
+      B,
+      EB + "export const q = (eb: Eb) => eb.fn('pg_catalog.now');\n",
+      [{ file: B, line: 2, rule: 'kysely-fn-now' }],
+    ],
+    [
+      'S22 pg_catalog.clock_timestamp() schema-qualified',
+      B,
+      KY + 'export const q = sql`select pg_catalog.clock_timestamp()`;\n',
+      [{ file: B, line: 2, rule: 'sql-clock-timestamp' }],
+    ],
+    [
+      'S23 fn(`now`) backtick quotes',
+      B,
+      EB + 'export const q = (eb: Eb) => eb.fn(`now`);\n',
+      [{ file: B, line: 2, rule: 'kysely-fn-now' }],
+    ],
+    [
+      // Prettier wraps the arrow-body ternary in parens; both forms fail.
+      'S24 now() in a ternary branch is a call, not a declaration',
+      B,
+      'export const pick = (c: boolean, now: () => Date) => c ? now() : 1;\n',
+      [{ file: B, line: 1, rule: 'sql-now' }],
+    ],
+    [
+      'S25 now() in a ternary inside a sql template',
+      B,
+      KY + 'export const q = (c: boolean) => sql`select ${c ? now() : 1}`;\n',
+      [{ file: B, line: 2, rule: 'sql-now' }],
+    ],
+    [
+      'S26 Clock reads in ternaries pass: this.clock.now(), clock.now(), clock?.now()',
+      B,
+      CLOCK_TERNARY_SOURCE,
+      [],
+    ],
+    [
+      'S27 pg_catalog.statement_timestamp() and pg_catalog.transaction_timestamp() schema-qualified',
+      B,
+      KY +
+        'export const q = sql`select pg_catalog.statement_timestamp()`;\n' +
+        'export const r = sql`select pg_catalog.transaction_timestamp()`;\n',
+      [
+        { file: B, line: 2, rule: 'sql-statement-timestamp' },
+        { file: B, line: 3, rule: 'sql-transaction-timestamp' },
+      ],
+    ],
+    [
+      // Already in Prettier's output form: the condition is too long, so `? now()` keeps its own line.
+      'S28 now() in a ternary branch split across lines by Prettier',
+      B,
+      "import type { Run } from './run.ts';\nexport function startedAt(run: Run, now: () => Date, fallback: Date): Date {\n  return run.isFirstAttemptOfThisAutomation && !run.resumedFromAWaitStepAfterTheUserReplied\n    ? now()\n    : fallback;\n}\n",
+      [{ file: B, line: 4, rule: 'sql-now' }],
+    ],
+    [
+      'S29 now() in the else branch of a ternary',
+      B,
+      'export const pick = (c: boolean, now: () => Date) => c ? 1 : now();\n',
+      [{ file: B, line: 1, rule: 'sql-now' }],
+    ],
+    [
+      // Prettier wraps the arrow-body ternary in parens; `await` sits between `?` and now().
+      'S30 await now() in a ternary branch is a call',
+      B,
+      'export const pick = async (c: boolean, now: () => Promise<Date>) => c ? await now() : 1;\n',
+      [{ file: B, line: 1, rule: 'sql-now' }],
+    ],
+    [
+      'S31 case now(): in a switch is a call',
+      B,
+      'export function f(x: Date, now: () => Date): number {\n  switch (x) {\n    case now():\n      return 1;\n    default:\n      return 0;\n  }\n}\n',
+      [{ file: B, line: 3, rule: 'sql-now' }],
+    ],
+    [
+      'S32 !now() in a ternary branch is a call',
+      B,
+      'export const pick = (c: boolean, now: () => boolean) => c ? !now() : false;\n',
+      [{ file: B, line: 1, rule: 'sql-now' }],
+    ],
+    [
+      'S33 now() declarations with modifiers pass: get, static, async',
+      B,
+      'export class Live {\n  get now(): Date {\n    return new Date(0);\n  }\n  static now(): Date {\n    return new Date(0);\n  }\n}\nexport class Later {\n  async now(): Promise<Date> {\n    return new Date(0);\n  }\n}\n',
+      [],
+    ],
+    [
+      'S34 abstract now(): Date; in an abstract class passes',
+      B,
+      'export abstract class Source {\n  abstract now(): Date;\n}\n',
+      [],
+    ],
+    [
+      // Prettier keeps the one-line type literal, so `now` follows `;` in both forms.
+      'S35 now(): Date in a single-line type literal passes',
+      B,
+      'export type Source = { id: string; now(): Date };\n',
+      [],
+    ],
+    [
+      // The `?` ending the comment must not make the next line's declaration look like a ternary.
+      'S36 now(): Date under a comment ending with ? passes',
+      B,
+      'export interface Source {\n  // is the value cached?\n  now(): Date;\n}\n',
+      [],
+    ],
+    [
+      'S37 fn(\'"pg_catalog"."now"\') quoted identifiers',
+      B,
+      EB + 'export const q = (eb: Eb) => eb.fn(\'"pg_catalog"."now"\');\n',
+      [{ file: B, line: 2, rule: 'kysely-fn-now' }],
+    ],
   ];
 
   it.each(rows)('%s', async (_title, rel, source, expected) => {
@@ -303,6 +454,68 @@ describe(`${ADR_0006_TIME}: Date.now(), bare new Date() and performance.now() ou
       'J12 scripts/ is out of scope',
       'scripts/uses-time.ts',
       KY + 'export const q = sql`select now()`;\nexport const t = Date.now();\n',
+      [],
+    ],
+    [
+      'J13 Date() without new fails',
+      I,
+      CL + 'export const s = Date();\n',
+      [{ file: I, line: 2, rule: 'date-call' }],
+    ],
+    [
+      'J14 Date(0) without new fails: it ignores the argument',
+      I,
+      CL + 'export const s = Date(0);\n',
+      [{ file: I, line: 2, rule: 'date-call' }],
+    ],
+    [
+      'J15 Date?.now() fails',
+      I,
+      CL + 'export const t = Date?.now();\n',
+      [{ file: I, line: 2, rule: 'date-now' }],
+    ],
+    [
+      'J16 performance?.now() fails',
+      I,
+      CL + 'export const t = performance?.now();\n',
+      [{ file: I, line: 2, rule: 'performance-now' }],
+    ],
+    [
+      'J17 process.hrtime() fails',
+      I,
+      CL + 'export const t = process.hrtime();\n',
+      [{ file: I, line: 2, rule: 'process-hrtime' }],
+    ],
+    [
+      'J18 process.hrtime.bigint() fails',
+      I,
+      CL + 'export const t = process.hrtime.bigint();\n',
+      [{ file: I, line: 2, rule: 'process-hrtime' }],
+    ],
+    [
+      'J19 Date(), Date?.now(), performance?.now() and process.hrtime inside src/clock/ pass',
+      C,
+      'export const a = Date();\nexport const b = Date?.now();\nexport const c = performance?.now();\nexport const d = process.hrtime.bigint();\n',
+      [],
+    ],
+    [
+      // Prettier collapses `new  Date (x)` to `new Date(x)`; both pass.
+      'J20 Date lookalikes pass: assertDate(x), new Date(x) and a Date type',
+      I,
+      CL +
+        'declare function assertDate(v: string): Date;\nexport const at = (x: string, d: Date) => [assertDate(x), new Date(x), new  Date (x), d];\n',
+      [],
+    ],
+    [
+      'J21 globalThis.Date() without new fails',
+      I,
+      CL + 'export const s = globalThis.Date();\n',
+      [{ file: I, line: 2, rule: 'date-call' }],
+    ],
+    [
+      'J22 new globalThis.Date(0) with an argument passes',
+      I,
+      CL + 'export const d = new globalThis.Date(0);\n',
       [],
     ],
   ];
