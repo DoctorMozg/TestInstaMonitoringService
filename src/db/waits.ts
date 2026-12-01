@@ -145,6 +145,17 @@ export async function getWait(tx: Tx, id: string): Promise<WaitRecord | null> {
   return row === undefined ? null : toWait(row);
 }
 
+// Callers hold the user-key lock before taking the wait row lock.
+export async function lockWait(tx: Tx, id: string): Promise<WaitRecord | null> {
+  const row = await sqlOf(tx)
+    .selectFrom('waits')
+    .selectAll()
+    .where('id', '=', id)
+    .forUpdate()
+    .executeTakeFirst();
+  return row === undefined ? null : toWait(row);
+}
+
 export async function findOpenWait(tx: Tx, key: UserKey): Promise<WaitRecord | null> {
   const row = await sqlOf(tx)
     .selectFrom('waits')

@@ -52,7 +52,10 @@ const PINO_INFO = 30;
 const PINO_WARN = 40;
 const silent = pino({ level: 'silent' });
 
-type CloseInput = Omit<Parameters<typeof closeWait>[1], 'now' | 'promotion' | 'post' | 'log'>;
+type CloseInput = Omit<
+  Parameters<typeof closeWait>[1],
+  'now' | 'clock' | 'promotion' | 'post' | 'log'
+>;
 type JobRow = {
   kind: string;
   dedupe_key: string | null;
@@ -187,7 +190,7 @@ async function close(
   let post = new PostCommit();
   const result = await withRestart(tdb.db, (tx) => {
     post = new PostCommit();
-    return closeWait(tx, { ...input, now, promotion: PROMOTION, post, log });
+    return closeWait(tx, { ...input, now, clock, promotion: PROMOTION, post, log });
   });
   return { result, post };
 }
@@ -343,7 +346,7 @@ describe(`${ADR_0001_RACE}`, () => {
       const result = await withRestart(tdb.db, async (tx) => {
         post = new PostCommit();
         await arrive();
-        return closeWait(tx, { ...input, now, promotion: PROMOTION, post, log: silent });
+        return closeWait(tx, { ...input, now, clock, promotion: PROMOTION, post, log: silent });
       });
       post.flush();
       return result;
@@ -415,7 +418,7 @@ describe(`${ADR_0001_RACE}`, () => {
       },
       (tx) => {
         post = new PostCommit();
-        return closeWait(tx, { ...timeOut(wait.id), now, promotion: PROMOTION, post, log });
+        return closeWait(tx, { ...timeOut(wait.id), now, clock, promotion: PROMOTION, post, log });
       },
     );
 
@@ -494,6 +497,7 @@ describe(`${ADR_0002_PROMOTION}`, () => {
         await closeWait(tx, {
           ...timeOut(first.wait.id),
           now: clock.now(),
+          clock,
           promotion: PROMOTION,
           post: rolledBack,
           log,
@@ -605,6 +609,7 @@ describe(`${ADR_0002_GUARD}`, () => {
         triggerCommentAt: promptKind === 'private_reply' ? reference : T0,
       });
 
+      clock.set(now);
       await close(timeOut(first.wait.id), { now });
 
       expect((await readWait(edge.wait.id)).status).toBe(expected);

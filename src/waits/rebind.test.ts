@@ -15,6 +15,7 @@ import { getWait, type WaitRecord } from '#db/waits';
 import { rerouteKey } from '#jobs/kinds';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
+import { closeWait } from './closer.ts';
 import { openOrQueueWait } from './open-wait.ts';
 import { rebindOnPromptSuccess } from './rebind.ts';
 import { withRestart } from './user-lock.ts';
@@ -423,6 +424,60 @@ describe(`${ADR_0002_REBIND_WHEN}`, () => {
 });
 
 describe(`${ADR_0002_LOCK_ORDER}`, () => {
+  it('does not rebind a promoted wait when the initiating wait closes while locking', async () => {
+    const bound = await seedWait(AUTHOR, 'opened');
+    const queued = await seedWait(AUTHOR, 'queued');
+    const key: UserKey = { platform: 'instagram', accountId: ACCT, igsid: AUTHOR };
+    const blockerPid = Promise.withResolvers<number>();
+    const closeAndRelease = Promise.withResolvers<void>();
+    const blocker = inTx(async (tx) => {
+      await lockUserKey(tx, key);
+      blockerPid.resolve(await backendPid(tx));
+      await closeAndRelease.promise;
+      await closeWait(tx, {
+        waitId: bound.wait.id,
+        to: 'timed_out',
+        endReason: 'timed_out',
+        runEffect: { kind: 'end' },
+        now: clock.now(),
+        clock,
+        promotion: { quietMs: 30_000, skewMs: 5_000 },
+        post: new PostCommit(),
+        log: silent,
+      });
+    });
+    void blocker.catch((error: unknown) => blockerPid.reject(error));
+    const blockedBy = await blockerPid.promise;
+    const rebindPid = Promise.withResolvers<number>();
+    let settled = false;
+    const rebindResult = inTx(async (tx) => {
+      rebindPid.resolve(await backendPid(tx));
+      return attempt(tx, bound.wait.id, RECIPIENT, new PostCommit(), silent);
+    });
+    void rebindResult.then(
+      () => {
+        settled = true;
+      },
+      (error: unknown) => {
+        settled = true;
+        rebindPid.reject(error);
+      },
+    );
+    try {
+      await waitUntilBlockedBy(await rebindPid.promise, blockedBy, () => settled);
+    } finally {
+      closeAndRelease.resolve();
+      await Promise.allSettled([blocker, rebindResult]);
+    }
+    await blocker;
+    expect(await rebindResult).toBe('unchanged');
+    expect(await keysOf([bound.wait, queued.wait])).toEqual([AUTHOR, AUTHOR]);
+    expect(await runContacts([bound.run, queued.run])).toEqual([AUTHOR, AUTHOR]);
+    expect((await inTx((tx) => getWait(tx, queued.wait.id)))?.status).toBe('open');
+    expect(await aliases()).toEqual([]);
+    expect(await rerouteJobs()).toEqual([]);
+  });
+
   it('two rebinds racing old->new and new->old in parallel transactions both settle without a deadlock', async () => {
     const one = await seedWait('u-1', 'opened');
     const two = await seedWait('u-2', 'opened');

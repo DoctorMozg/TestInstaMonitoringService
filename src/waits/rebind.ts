@@ -62,6 +62,8 @@ export async function rebindOnPromptSuccess(tx: Tx, p: RebindParams): Promise<Re
       `rebindOnPromptSuccess: wait ${wait.id} was re-keyed while locking`,
     );
   }
+  // A closer may have promoted another wait while this transaction waited for the keys.
+  if (reread.status !== 'open') return 'unchanged';
 
   if ((await findOpenWait(tx, newKey)) !== null) {
     // The wait keeps its provisional key and times out on it (K1 behaviour for this wait).

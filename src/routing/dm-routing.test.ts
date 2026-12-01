@@ -278,6 +278,7 @@ describe('inbound DM routing', () => {
         endReason: 'timed_out',
         runEffect: { kind: 'end' },
         now: NOW,
+        clock,
         promotion: deps().config.promotion,
         post: new PostCommit(),
         log,

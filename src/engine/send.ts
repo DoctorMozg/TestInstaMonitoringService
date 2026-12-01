@@ -88,6 +88,10 @@ const addMs = (now: Date, ms: number): Date => new Date(now.getTime() + ms);
 function fenced(result: FencedResult): void {
   if (result === 'lease_lost') throw new StaleLease();
 }
+async function completeAfterEffect(tx: Tx, deps: SendDeps, lease: JobLease): Promise<void> {
+  if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1 }))) throw new StaleLease();
+  fenced(await complete(tx, lease, deps.clock.now()));
+}
 async function transaction<T>(
   deps: SendDeps,
   fn: (tx: Tx, post: PostCommit) => Promise<T>,
@@ -217,8 +221,8 @@ async function prepare(
           throw new PrepareChanged();
       }
       await insertFailedGuard(tx, { ...base, errorClass: window.errorClass });
-      fenced(await complete(tx, lease, now));
       await handlers.onTerminalFailure(tx, { errorClass: window.errorClass }, post);
+      await completeAfterEffect(tx, deps, lease);
       return null;
     }
     const token = await takeToken(tx, {
@@ -240,10 +244,10 @@ async function prepare(
         }
       }
       if (token.reason === 'no_account') {
-        fenced(await complete(tx, lease, now));
         post.add(() => metrics.sendNoAccountTotal.inc());
         deps.log.error({ accountId: run.accountId }, 'send account missing');
         await handlers.onTerminalFailure(tx, { errorClass: 'permanent' }, post);
+        await completeAfterEffect(tx, deps, lease);
       } else
         fenced(
           await reschedule(
@@ -391,7 +395,6 @@ async function settle(
       throw new StaleLease();
     await applyUsage(tx, deps, run, result.usage, now);
     if (success) {
-      fenced(await complete(tx, lease, now));
       await handlers.onSuccess(
         tx,
         {
@@ -414,6 +417,7 @@ async function settle(
         },
         post,
       );
+      await completeAfterEffect(tx, deps, lease);
       return;
     }
     if (!(result instanceof PlatformError)) throw new Error('runAttempt: invalid error outcome');
@@ -452,12 +456,12 @@ async function settle(
           config: deps.config,
           post,
         });
-      fenced(await complete(tx, lease, now));
       const errorClass =
         result.errorClass === 'window_closed' || result.errorClass === 'expired'
           ? result.errorClass
           : 'permanent';
       await handlers.onTerminalFailure(tx, { errorClass }, post);
+      await completeAfterEffect(tx, deps, lease);
       return;
     }
     if (

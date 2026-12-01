@@ -357,6 +357,7 @@ describe('ADR-0003 pinned definitions', () => {
           contextSet: { key: 'email', value: 'user@example.com' },
         },
         now: NOW,
+        clock,
         promotion: config.promotion,
         post,
         log,

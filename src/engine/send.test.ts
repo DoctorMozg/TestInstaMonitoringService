@@ -911,6 +911,7 @@ describe('ADR-0005 send attempt', () => {
           endReason: 'cancelled',
           runEffect: { kind: 'end' },
           now: NOW,
+          clock,
           promotion: config.promotion,
           post: new PostCommit(),
           log,

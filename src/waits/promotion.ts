@@ -1,20 +1,22 @@
 import type { Logger } from 'pino';
+import type { Clock } from '#clock/clock';
 import type { Tx } from '#db/connection';
 import { getLastInboundAt } from '#db/contacts';
 import type { PromptKind, RunEndReason, WaitEndReason } from '#db/enums';
 import type { UserKey } from '#db/locks';
-import { endRun, getRun, type RunRecord } from '#db/runs';
+import { endRun, getRun, lockRun, type RunRecord } from '#db/runs';
 import {
   closeWaitCas,
   findOpenWait,
   listQueuedOldestFirst,
+  lockWait,
   openQueuedWait,
-  type QueuedWaitRecord,
   type WaitRecord,
 } from '#db/waits';
 import { enqueue } from '#jobs/enqueue';
 import { promptKey } from '#jobs/kinds';
 import type { PostCommit } from '#shared/post-commit';
+import { RestartTransaction } from './user-lock.ts';
 
 export type PromotionConfig = { quietMs: number; skewMs: number };
 
@@ -92,18 +94,8 @@ export async function endRunForWait(
   return ended;
 }
 
-async function windowOpen(
-  tx: Tx,
-  key: UserKey,
-  wait: QueuedWaitRecord,
-  now: Date,
-  skewMs: number,
-): Promise<boolean> {
-  // A dm wait with no inbound DM from the contact has no 24 h window at all.
-  const reference =
-    wait.promptKind === 'dm' ? await getLastInboundAt(tx, key) : wait.triggerCommentAt;
+function windowOpen(wait: WaitRecord, reference: Date | null, now: Date, skewMs: number): boolean {
   if (reference === null) return false;
-  // Skew shrinks the window so a clock ahead of Meta's never sends just past the limit.
   return now.getTime() - reference.getTime() < WINDOW_MS[wait.promptKind] - skewMs;
 }
 
@@ -111,20 +103,34 @@ async function windowOpen(
 export async function promoteNext(
   tx: Tx,
   key: UserKey,
-  p: { now: Date; promotion: PromotionConfig; post: PostCommit; log: Logger },
+  p: { clock: Clock; promotion: PromotionConfig; post: PostCommit; log: Logger },
 ): Promise<WaitRecord | null> {
-  const { now, promotion, post, log } = p;
-  assertValidDate('promoteNext', 'now', now);
+  const { clock, promotion, post, log } = p;
   assertPromotionConfig('promoteNext', promotion);
   if ((await findOpenWait(tx, key)) !== null) return null;
 
   // Candidates go one at a time, oldest first: each outcome decides whether the next is reached.
   /* oxlint-disable no-await-in-loop */
   for (const candidate of await listQueuedOldestFirst(tx, key)) {
-    // A wait of a run that is no longer active stays queued; cancel_runs closes it.
-    if (candidate.runStatus !== 'active') continue;
-
-    if (!(await windowOpen(tx, key, candidate, now, promotion.skewMs))) {
+    // Lock wait then run under the user-key lock, and re-read both after any contention.
+    const wait = await lockWait(tx, candidate.id);
+    if (wait === null || wait.status !== 'queued') continue;
+    if (
+      wait.platform !== key.platform ||
+      wait.accountId !== key.accountId ||
+      wait.contactIgsid !== key.igsid
+    )
+      throw new RestartTransaction(
+        `promoteNext: queued wait ${wait.id} moved outside its user key`,
+      );
+    const run = await lockRun(tx, wait.runId);
+    if (run === null) throw new Error(`promoteNext: run ${wait.runId} missing`);
+    if (run.status !== 'active') continue;
+    const reference =
+      wait.promptKind === 'dm' ? await getLastInboundAt(tx, key) : run.triggerCommentAt;
+    const now = clock.now();
+    assertValidDate('promoteNext', 'now', now);
+    if (!windowOpen(wait, reference, now, promotion.skewMs)) {
       const expired = await closeWaitCas(tx, {
         id: candidate.id,
         from: ['queued'],

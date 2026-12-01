@@ -75,13 +75,13 @@ async function finish(
     const current = await latestBySendKey(tx, attempt.sendKey);
     if (current?.id !== attempt.id || current.status !== 'unknown') throw new StaleReconcile();
   }
-  if ((await complete(tx, { id: req.job.id, leaseToken: req.job.leaseToken }, now)) !== 'ok')
-    throw new StaleReconcile();
   await handlers.onSuccess(
     tx,
     { attempt, externalId, recipientId: null, alreadyDone: false, deliveredUnknown },
     post,
   );
+  const lease = await fence(deps, req, tx);
+  if ((await complete(tx, lease, deps.clock.now())) !== 'ok') throw new StaleReconcile();
   if (deliveredUnknown && req.channel !== 'public_reply') {
     post.add(() => metrics.sendUnknownDeliveredTotal.inc({ channel: req.channel }));
     deps.log.error(

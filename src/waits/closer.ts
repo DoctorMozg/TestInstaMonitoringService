@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import type { Clock } from '#clock/clock';
 import type { Tx } from '#db/connection';
 import type { WaitEndReason } from '#db/enums';
 import { advanceRun, getRun } from '#db/runs';
@@ -19,6 +20,7 @@ type CloseWaitParams = {
   endReason: WaitEndReason;
   runEffect: RunEffect;
   now: Date;
+  clock: Clock;
   promotion: PromotionConfig;
   post: PostCommit;
   log: Logger;
@@ -92,7 +94,7 @@ async function advance(
 // The one closer of every wait (ADR-0002). May throw RestartTransaction: run it under withRestart.
 export async function closeWait(tx: Tx, p: CloseWaitParams): Promise<'closed' | 'already_closed'> {
   validate(p);
-  const { waitId, to, endReason, runEffect, now, promotion, post, log } = p;
+  const { waitId, to, endReason, runEffect, now, clock, promotion, post, log } = p;
   const locked = await lockWaitKey(tx, waitId);
   if (locked === null) throw new Error(`closeWait: no wait with id ${waitId}`);
 
@@ -114,7 +116,7 @@ export async function closeWait(tx: Tx, p: CloseWaitParams): Promise<'closed' | 
   await promoteNext(
     tx,
     { platform: closed.platform, accountId: closed.accountId, igsid: closed.contactIgsid },
-    { now, promotion, post, log },
+    { clock, promotion, post, log },
   );
   return 'closed';
 }
