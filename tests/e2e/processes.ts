@@ -1,19 +1,45 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const APP_SECRET = 'test-meta-app-secret';
 export const TOKEN_SECRET = 'test-gateway-token-secret';
 
 export interface ProcessHandle {
-  child: ChildProcessWithoutNullStreams;
+  child: ChildProcess;
   output(): string;
+  listeningPorts: ReadonlySet<number> | null;
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>;
 }
 
-export function startProcess(script: string, env: NodeJS.ProcessEnv): ProcessHandle {
-  const child = spawn(process.execPath, [script], { env });
+export function startProcess(
+  script: string,
+  env: NodeJS.ProcessEnv,
+  options: { observeListening?: boolean } = {},
+): ProcessHandle {
+  const observe = options.observeListening ?? true;
+  const probe = fileURLToPath(new URL('./listen-probe.ts', import.meta.url));
+  const child = observe
+    ? spawn(process.execPath, ['--import', probe, script], {
+        env,
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      })
+    : spawn(process.execPath, [script], { env });
+  const listeningPorts = observe ? new Set<number>() : null;
+  child.on('message', (message: unknown) => {
+    if (
+      typeof message === 'object' &&
+      message !== null &&
+      'type' in message &&
+      message.type === 'test-listening' &&
+      'port' in message &&
+      typeof message.port === 'number'
+    )
+      listeningPorts?.add(message.port);
+  });
   let output = '';
+  if (child.stdout === null || child.stderr === null) throw new Error('Missing child output pipes');
   child.stdout.on('data', (data: Buffer) => {
     output = (output + data.toString()).slice(-20000);
   });
@@ -26,7 +52,7 @@ export function startProcess(script: string, env: NodeJS.ProcessEnv): ProcessHan
       child.once('exit', (code, signal) => resolve({ code, signal }));
     },
   );
-  return { child, output: () => output, exited };
+  return { child, output: () => output, exited, listeningPorts };
 }
 
 export async function freePort(): Promise<number> {
@@ -77,6 +103,10 @@ export async function waitHealthy(handle: ProcessHandle, port: number): Promise<
   });
   const deadline = performance.now() + 30000;
   while (performance.now() < deadline) {
+    if (handle.listeningPorts !== null && !handle.listeningPorts.has(port)) {
+      await Promise.race([failed, delay(100)]);
+      continue;
+    }
     const healthy = await Promise.race([
       failed,
       (async (): Promise<boolean> => {
@@ -101,8 +131,7 @@ export async function waitHealthy(handle: ProcessHandle, port: number): Promise<
       })(),
     ]);
     if (healthy) {
-      // A competing listener can briefly respond while our process fails to bind.
-      await Promise.race([failed, delay(500)]);
+      if (handle.child.connected) handle.child.disconnect();
       return;
     }
     await Promise.race([failed, delay(100)]);

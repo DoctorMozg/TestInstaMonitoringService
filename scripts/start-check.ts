@@ -26,15 +26,17 @@ async function main(): Promise<void> {
     let workerPort = await freePort();
     while (workerPort === apiPort) workerPort = await freePort();
     const env = processEnv(container.getConnectionUri(), apiPort, workerPort);
-    const migration = startProcess('src/app/migrate.ts', env);
+    const migration = startProcess('src/app/migrate.ts', env, { observeListening: false });
     children.push(migration);
     await waitExit(migration, 30000);
-    const api = startProcess('src/app/api.ts', env);
-    children.push(api);
-    const worker = startProcess('src/app/worker.ts', env);
-    children.push(worker);
-    await Promise.all([waitHealthy(api, apiPort), waitHealthy(worker, workerPort)]);
-    await cleanup([async () => stopProcess(api), async () => stopProcess(worker)]);
+    for (const observeListening of [false, true]) {
+      const api = startProcess('src/app/api.ts', env, { observeListening });
+      children.push(api);
+      const worker = startProcess('src/app/worker.ts', env, { observeListening });
+      children.push(worker);
+      await Promise.all([waitHealthy(api, apiPort), waitHealthy(worker, workerPort)]);
+      await cleanup([async () => stopProcess(api), async () => stopProcess(worker)]);
+    }
     console.log('API and worker start checks passed');
   } catch (err) {
     failure = err;
