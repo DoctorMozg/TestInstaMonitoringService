@@ -700,3 +700,122 @@ describe('ADR-0005 ambiguous sends', () => {
     },
   );
 });
+
+describe('step run fences during reconciliation', () => {
+  it('does not reconcile after its lease expires while waiting for the run lock', async () => {
+    const attemptId = await seedAttempt('public_reply');
+    const blocker = await db.pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM runs WHERE id = $1 FOR UPDATE', [run.id]);
+      const pid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      if (pid === undefined) throw new Error('missing blocker pid');
+      const pending = sendWithReconcile(deps(), request(), handlers);
+      await vi.waitFor(async () => {
+        const waiters = await db.pool.query<{ blocked: boolean }>(
+          'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+          [pid],
+        );
+        expect(waiters.rows[0]?.blocked).toBe(true);
+      });
+      clock.advance(61000);
+      await blocker.query('COMMIT');
+      await pending;
+      expect(fake.calls).toHaveLength(0);
+      expect(
+        (
+          await db.sql
+            .selectFrom('step_executions')
+            .select('status')
+            .where('id', '=', attemptId)
+            .executeTakeFirstOrThrow()
+        ).status,
+      ).toBe('in_flight');
+      expect((await rows()).job.status).toBe('running');
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+  });
+
+  it.each(['cancel', 'advance'] as const)(
+    'waits for a concurrent %s before deciding to reconcile',
+    async (change) => {
+      const attemptId = await seedAttempt('public_reply');
+      const blocker = await db.pool.connect();
+      try {
+        await blocker.query('BEGIN');
+        if (change === 'cancel') {
+          await blocker.query(
+            "UPDATE runs SET status = 'cancelled', end_reason = 'cancelled', ended_at = $2 WHERE id = $1",
+            [run.id, NOW],
+          );
+        } else {
+          await blocker.query(
+            'UPDATE runs SET cursor = 1, cursor_seq = 1, version = 1 WHERE id = $1',
+            [run.id],
+          );
+        }
+        const pid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+          ?.pid;
+        if (pid === undefined) throw new Error('missing blocker pid');
+        const pending = sendWithReconcile(deps(), request(), handlers);
+        await vi.waitFor(async () => {
+          const waiters = await db.pool.query<{ blocked: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+            [pid],
+          );
+          expect(waiters.rows[0]?.blocked).toBe(true);
+        });
+        await blocker.query('COMMIT');
+        await pending;
+        expect(fake.calls).toHaveLength(0);
+        expect(
+          (
+            await db.sql
+              .selectFrom('step_executions')
+              .select('status')
+              .where('id', '=', attemptId)
+              .executeTakeFirstOrThrow()
+          ).status,
+        ).toBe('in_flight');
+        expect((await rows()).job.status).toBe('done');
+        expect(onSuccess).not.toHaveBeenCalled();
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+    },
+  );
+
+  it.each(['cancel', 'advance'] as const)(
+    'does not read or resend after the run %s',
+    async (change) => {
+      const attemptId = await seedAttempt('public_reply');
+      if (change === 'cancel') {
+        await db.sql
+          .updateTable('runs')
+          .set({ status: 'cancelled', end_reason: 'cancelled', ended_at: NOW })
+          .where('id', '=', run.id)
+          .execute();
+      } else {
+        await db.sql
+          .updateTable('runs')
+          .set({ cursor: 1, cursor_seq: 1, version: 1 })
+          .where('id', '=', run.id)
+          .execute();
+      }
+      await sendWithReconcile(deps(), request(), handlers);
+      expect(fake.calls).toHaveLength(0);
+      const attempt = await db.sql
+        .selectFrom('step_executions')
+        .selectAll()
+        .where('id', '=', attemptId)
+        .executeTakeFirstOrThrow();
+      expect(attempt.status).toBe('in_flight');
+      expect((await rows()).job.status).toBe('done');
+      expect(onSuccess).not.toHaveBeenCalled();
+    },
+  );
+});

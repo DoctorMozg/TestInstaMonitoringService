@@ -163,6 +163,17 @@ export async function getRun(tx: Tx, id: string): Promise<RunRecord | null> {
   return row === undefined ? null : toRunRecord(row);
 }
 
+// Serialize a send decision with cancellation and cursor transitions.
+export async function lockRun(tx: Tx, id: string): Promise<RunRecord | null> {
+  const row = await sqlOf(tx)
+    .selectFrom('runs')
+    .selectAll()
+    .where('id', '=', id)
+    .forUpdate()
+    .executeTakeFirst();
+  return row === undefined ? null : toRunRecord(row);
+}
+
 export async function advanceRun(
   tx: Tx,
   p: {

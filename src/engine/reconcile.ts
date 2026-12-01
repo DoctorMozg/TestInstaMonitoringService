@@ -1,6 +1,6 @@
 import { withTx, type Tx } from '#db/connection';
 import { claimMatchingEcho } from '#db/outbound-echoes';
-import { getRun, type RunRecord } from '#db/runs';
+import { getRun, lockRun, type RunRecord } from '#db/runs';
 import {
   countUnknownForStep,
   latestBySendKey,
@@ -97,7 +97,16 @@ async function prepare(
   handlers: PurposeHandlers,
 ): Promise<Prepared> {
   return transaction(deps, async (tx, post) => {
-    await fence(deps, req, tx);
+    const lease = await fence(deps, req, tx);
+    if (req.purpose === 'step') {
+      const run = await lockRun(tx, req.run.id);
+      if (run === null) throw new Error(`sendWithReconcile: run ${req.run.id} not found`);
+      await fence(deps, req, tx);
+      if (run.status !== 'active' || run.cursorSeq !== req.cursorSeq) {
+        if ((await complete(tx, lease, deps.clock.now())) !== 'ok') throw new StaleReconcile();
+        return { kind: 'done' };
+      }
+    }
     const key = req.job.dedupeKey;
     if (key === null || key === '')
       throw new RangeError('sendWithReconcile: job dedupeKey required');
@@ -113,6 +122,7 @@ async function prepare(
       if (req.waitId === undefined || req.waitId === '')
         throw new RangeError('sendWithReconcile: waitId required for prompt');
       const wait = await lockWaitKey(tx, req.waitId);
+      await fence(deps, req, tx);
       if (wait?.status !== 'open') {
         if (
           (await complete(

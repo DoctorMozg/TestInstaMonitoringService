@@ -733,6 +733,91 @@ describe('ADR-0005 send attempt', () => {
       blocker.release();
     }
   });
+  it.each([
+    { delay: 2000, expiredLease: false },
+    { delay: 61000, expiredLease: true },
+  ])(
+    'checks window and lease after waiting $delay ms on the run lock',
+    async ({ delay, expiredLease }) => {
+      await db.sql
+        .updateTable('runs')
+        .set({ trigger_comment_at: new Date(NOW.getTime() - 86400000 + config.skewMs + 1000) })
+        .where('id', '=', run.id)
+        .execute();
+      const before = await withTx(db.db, (tx) => getAccount(tx, 'account'));
+      const blocker = await db.pool.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT id FROM runs WHERE id = $1 FOR UPDATE', [run.id]);
+        const pid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+          ?.pid;
+        if (pid === undefined) throw new Error('missing blocker pid');
+        const pending = runAttempt(deps(), request(), handlers);
+        await vi.waitFor(async () => {
+          const waiters = await db.pool.query<{ blocked: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+            [pid],
+          );
+          expect(waiters.rows[0]?.blocked).toBe(true);
+        });
+        clock.advance(delay);
+        await blocker.query('COMMIT');
+        await pending;
+        expect(fake.calls).toHaveLength(0);
+        const state = await rows();
+        expect(state.attempts.map((attempt) => attempt.error_class)).toEqual(
+          expiredLease ? [] : ['expired'],
+        );
+        expect(state.job.status).toBe(expiredLease ? 'running' : 'done');
+        expect(onTerminalFailure).toHaveBeenCalledTimes(expiredLease ? 0 : 1);
+        expect((await withTx(db.db, (tx) => getAccount(tx, 'account')))?.sendTokens).toBe(
+          before?.sendTokens,
+        );
+      } finally {
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
+    },
+  );
+  it('rechecks a renewed DM window after waiting for the run lock', async () => {
+    const key = { platform: 'instagram' as const, accountId: 'account', igsid: 'person' };
+    await withTx(db.db, (tx) =>
+      upsertInboundContact(tx, {
+        id: randomUUID(),
+        key,
+        lastInboundAt: new Date(NOW.getTime() - 86400000),
+      }),
+    );
+    const blocker = await db.pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM runs WHERE id = $1 FOR UPDATE', [run.id]);
+      const pid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      if (pid === undefined) throw new Error('missing blocker pid');
+      const pending = runAttempt(deps(), { ...request(), channel: 'dm' }, handlers);
+      await vi.waitFor(async () => {
+        const waiters = await db.pool.query<{ blocked: boolean }>(
+          'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+          [pid],
+        );
+        expect(waiters.rows[0]?.blocked).toBe(true);
+      });
+      await withTx(db.db, (tx) =>
+        upsertInboundContact(tx, { id: randomUUID(), key, lastInboundAt: NOW }),
+      );
+      await blocker.query('COMMIT');
+      await pending;
+      expect(fake.calls).toMatchObject([
+        { method: 'sendMessage', input: { recipientIgsid: 'person' } },
+      ]);
+      expect(onTerminalFailure).not.toHaveBeenCalled();
+      expect(onSuccess).toHaveBeenCalledOnce();
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+  });
   it('refunds the last job attempt when repeated preparation restarts occur before a send', async () => {
     const opened = await withTx(db.db, async (tx) => {
       await upsertInboundContact(tx, {

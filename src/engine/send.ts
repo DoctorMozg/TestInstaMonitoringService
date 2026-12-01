@@ -4,7 +4,7 @@ import { pauseAccountUntil, takeToken, type BucketConfig } from '#db/accounts';
 import { withTx, type Db, type Tx } from '#db/connection';
 import { getLastInboundAt } from '#db/contacts';
 import type { Channel } from '#db/enums';
-import { getRun, type RunRecord } from '#db/runs';
+import { getRun, lockRun, type RunRecord } from '#db/runs';
 import {
   finishAttempt,
   insertFailedGuard,
@@ -125,6 +125,17 @@ async function prepare(
     }
     const run = await getRun(tx, req.run.id);
     if (run === null) throw new Error(`runAttempt: run ${req.run.id} not found`);
+    if (req.purpose === 'step' && (run.status !== 'active' || run.cursorSeq !== req.cursorSeq)) {
+      const locked = await lockRun(tx, run.id);
+      if (locked === null) throw new Error(`runAttempt: run ${run.id} not found`);
+      if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+        throw new StaleLease();
+      if (locked.status !== 'active' || locked.cursorSeq !== req.cursorSeq) {
+        fenced(await complete(tx, lease, deps.clock.now()));
+        return null;
+      }
+      throw new PrepareChanged();
+    }
     const lastInboundAt = await getLastInboundAt(tx, {
       platform: run.platform,
       accountId: run.accountId,
@@ -152,8 +163,36 @@ async function prepare(
       now,
     };
     if (!window.ok) {
+      if (req.purpose === 'step') {
+        const locked = await lockRun(tx, run.id);
+        if (locked === null) throw new Error(`runAttempt: run ${run.id} not found`);
+        if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+          throw new StaleLease();
+        if (locked.status !== 'active' || locked.cursorSeq !== req.cursorSeq) {
+          fenced(await complete(tx, lease, deps.clock.now()));
+          return null;
+        }
+        const currentInboundAt = await getLastInboundAt(tx, {
+          platform: locked.platform,
+          accountId: locked.accountId,
+          igsid: locked.contactIgsid,
+        });
+        if (
+          checkWindow({
+            channel: req.channel,
+            purpose: req.purpose,
+            now: deps.clock.now(),
+            triggerCommentAt: locked.triggerCommentAt,
+            lastInboundAt: currentInboundAt,
+            skewMs: deps.config.skewMs,
+          }).ok
+        )
+          throw new PrepareChanged();
+      }
       if (req.purpose !== 'step') {
         const wait = await lockWaitKey(tx, req.waitId as string);
+        if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+          throw new StaleLease();
         if (wait?.status !== 'open') {
           fenced(await complete(tx, lease, deps.clock.now()));
           return null;
@@ -190,6 +229,16 @@ async function prepare(
       inactiveRescheduleMs: deps.config.inactiveRescheduleMs,
     });
     if (!token.ok) {
+      if (req.purpose === 'step') {
+        const locked = await lockRun(tx, run.id);
+        if (locked === null) throw new Error(`runAttempt: run ${run.id} not found`);
+        if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+          throw new StaleLease();
+        if (locked.status !== 'active' || locked.cursorSeq !== req.cursorSeq) {
+          fenced(await complete(tx, lease, deps.clock.now()));
+          return null;
+        }
+      }
       if (token.reason === 'no_account') {
         fenced(await complete(tx, lease, now));
         post.add(() => metrics.sendNoAccountTotal.inc());
@@ -209,17 +258,24 @@ async function prepare(
     // through commit, and roll back the token if it has already closed.
     if (req.purpose !== 'step' && (await lockWaitKey(tx, req.waitId as string))?.status !== 'open')
       throw new PrepareChanged();
-    // Token or key locks can block across the messaging-window deadline.
-    if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
-      throw new StaleLease();
-    const startedAt = deps.clock.now();
-    const currentRun = await getRun(tx, run.id);
+    const currentRun =
+      req.purpose === 'step' ? await lockRun(tx, run.id) : await getRun(tx, run.id);
     if (currentRun === null) throw new Error(`runAttempt: run ${run.id} not found`);
+    // Roll back the consumed token; the next transaction completes the stale job.
+    if (
+      req.purpose === 'step' &&
+      (currentRun.status !== 'active' || currentRun.cursorSeq !== req.cursorSeq)
+    )
+      throw new PrepareChanged();
     const currentInboundAt = await getLastInboundAt(tx, {
       platform: currentRun.platform,
       accountId: currentRun.accountId,
       igsid: currentRun.contactIgsid,
     });
+    // A token, user-key, or run lock can block past both the lease and the window.
+    if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+      throw new StaleLease();
+    const startedAt = deps.clock.now();
     const rechecked = checkWindow({
       channel: req.channel,
       purpose: req.purpose,
