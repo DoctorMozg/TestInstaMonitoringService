@@ -65,6 +65,7 @@ We will apply these conventions everywhere in the backend.
 
 ## Provenance / Links
 
-- **Status**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:50:01Z

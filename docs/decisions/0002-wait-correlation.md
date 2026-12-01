@@ -210,7 +210,7 @@ Waits:
   restart and the run cursor stays on the step. `wait_timeout` does CAS `open -> timed_out` through the closer and is a no-op if the wait is
   closed.
 - Terminal failure of a `prompt` or `retry_prompt` send (`window_closed`, `permanent`, `expired`, or
-  the job going `dead`, via ADR-0001's `onDead(trx, job)` hook) goes through the closer: the wait
+  the job going `dead`, via ADR-0001's `onDead(trx, job, now, postCommit)` hook) goes through the closer: the wait
   becomes `expired` with `end_reason = send_failed` or `window_closed`, the run `failed`, and the next
   queued wait is promoted. A prompt that is unsent because the account is paused leaves the wait
   `open`; the send-time guard ends it when its window passes. Metric `prompt_send_lag` fires on
@@ -239,7 +239,8 @@ Waits:
 - Cancel: `cancelled` is produced by ADR-0003's `cancel_runs`, which works one user key per
   transaction (lock, cancel that key's waits, promote the next live wait).
 - Echoes (`is_echo`) and `message_edit` events never touch waits, `unmatched` rows or
-  `last_inbound_at`. Echoes go to ADR-0005's echo table; `message_edit` is logged and ignored, since
+  `last_inbound_at`. Echoes with text, including empty text, go to ADR-0005's echo table; echoes
+  without text are skipped. `message_edit` is logged and ignored, since
   the original DM already counted.
 - Re-route: `reroute_unmatched` replays `unmatched` DMs from the bound IGSID in Meta timestamp order,
   only those at or after the prompt's accepted time, through the normal inbound path. It validates
@@ -382,7 +383,10 @@ Concurrency suite (Testcontainers, injected Clock):
 
 ## Provenance / Links
 
-- **Status**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:01:52Z
 - **Amendment** (sixth: disabled-only comments record no_match, migration wording aligned with ADR-0008, redaction/metrics/enqueue/per-account-pause text alignments): signed drmozg@2026-11-28T18:45:41Z
+
+- **Cross-reference correction** (ADR-0001 dead-hook signature): written 2026-12-01T20:13:08Z by Codex (`gpt-6.1-terra`); trigger: user-approved governance reconciliation.

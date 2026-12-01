@@ -448,10 +448,12 @@ Meta's usage numbers track our buckets.
 
 ## Provenance / Links
 
-- **Status**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:38:25Z
 - **Amendment** (D1 consistency pass: subscription_check account_id and listDead exclusion, counters pre-created at 0, dead unknown send treated as delivered, NUL stripped at ingest, text alignments): signed drmozg@2026-11-28T18:00:22Z
 - **Amendment** (seventh: this service is Meta's webhook receiver, account-less dead jobs by operator script permanently, offboarded send_state with POST /account/offboard): signed drmozg@2026-11-28T19:31:53Z
 
-- **Amendment** (ADR-0001 reservation/activation cross-reference and textless echo policy): user approval 2026-12-01; written 2026-12-01T19:57:23Z by Codex (`gpt-6.1-terra`); trigger: user-approved governance proposal.
+- **Amendment** (ADR-0001 reservation/activation cross-reference): user approval 2026-12-01; written 2026-12-01T19:57:23Z by Codex (`gpt-6.1-terra`); trigger: user-approved governance proposal.
+- **Amendment** (skip absent-text echoes): user selected this policy separately during U64 review on 2026-12-01; provenance clarified 2026-12-01T20:11:27Z by Codex (`gpt-6.1-terra`); trigger: user-confirmed echo behavior.

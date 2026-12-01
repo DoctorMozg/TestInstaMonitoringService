@@ -315,7 +315,8 @@ waits/ -> jobs, db, shared                    worker/maintenance/ -> platform/po
 
 ## Provenance / Links
 
-- **Status**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:06:55Z
 - **Amendment** (D1 panel follow-ups: migrate.ts in app/, dead subscription_check handling, ADR-0008 rows 15-19 and ingest batching, as applicable): signed drmozg@2026-11-28T16:11:23Z

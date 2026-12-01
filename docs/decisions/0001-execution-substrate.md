@@ -117,7 +117,7 @@ commit together:
 | `liveJobsOfVersion(kind, payloadV)` | read-only: count of `queued` or `running` jobs of that kind and `payload_v`; the pre-deploy reader check | `app/migrate.ts` (ADR-0006) |
 | `queueHealth(now)` / `subscriptionHealth(now)` | read-only: the queue gauges of the metric map, and per account with `send_state = 'active'` the `max(finished_at)` of its `done` `subscription_check` jobs (0 when none is retained) | metrics sampler (ADR-0008 rows 9, 20) |
 
-Each kind may register `onDead(trx, job, postCommit)`, run in the transaction that marks the job `dead`; callbacks are flushed only after the outer transaction commits. Send
+Each kind may register `onDead(trx, job, now, postCommit)`, run in the transaction that marks the job `dead`; callbacks are flushed only after the outer transaction commits. Send
 kinds use it to settle their step from its latest attempt, found by the job's `dedupe_key` (ADR-0008 row 14). If that attempt is
 `unknown`, the step is recorded `unknown` and treated as delivered, with ADR-0005's alert: a DM step advances the run and a prompt
 sets `prompt_sent_at` and starts its timeout. With no attempt or a known failure, `onDead` ends the wait and run (ADR-0002,
@@ -380,7 +380,7 @@ pg-boss: Graphile Worker's 4 h crash lock cannot serve the ambiguous-send retry.
 - Graphile Worker: the 4 h crash lock and flags-only filtering are deltas; throttled accounts need
   flags set at enqueue; `reschedule` without attempts needs a workaround.
 
-The `jobs/` port (ingest, enqueue, enqueueMany, claim, complete, fail, reschedule, heartbeat, onDead, listDead, retryDead, purge, queueHealth, subscriptionHealth, liveJobsOfVersion) is what keeps a
+The `jobs/` port (ingest, enqueue, enqueueMany, claim, activate, complete, fail, release, reschedule, heartbeat, onDead, listDead, retryDead, purge, queueHealth, subscriptionHealth, liveJobsOfVersion) is what keeps a
 swap bounded; callers must never query the table. Exiting to DBOS or Temporal means rewriting the
 engine as workflows, keeping the run, wait and correlation tables, and running both substrates until
 open waits drain (up to 72 h).
@@ -415,7 +415,8 @@ open waits drain (up to 72 h).
 
 ## Provenance / Links
 
-- **Status**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
+- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:00:29Z
 - **Amendment** (dead `reply_comment` job ends the step `unknown`, run continues; aligns with ADR-0005): signed drmozg@2026-11-28T15:33:27Z
