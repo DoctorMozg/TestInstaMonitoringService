@@ -87,15 +87,20 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
   }
   const run = await lockRun(tx, job.envelope.runId);
   if (run === null || run.status !== 'active') return;
+  if (job.kind === 'execute_step' && job.dedupeKey !== stepKey(run.id, run.cursorSeq)) return;
   if (
     await isCancellationPending(tx, {
       automationId: run.automationId,
       versionId: run.automationVersionId,
       createdAt: run.createdAt,
     })
-  )
+  ) {
+    if (job.kind === 'execute_step') {
+      const type = await readRawStepType(tx, run.automationVersionId, run.cursor);
+      await recordReplyIfNeeded(tx, job, run, attempt, type, now, deps);
+    }
     return;
-  if (job.kind === 'execute_step' && job.dedupeKey !== stepKey(run.id, run.cursorSeq)) return;
+  }
   const post = new PostCommit();
   if (job.kind === 'execute_step') {
     await settleStep(tx, job, run, attempt, unknown, now, post, deps);
@@ -134,6 +139,42 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
   post.flush();
 }
 
+async function recordReplyIfNeeded(
+  tx: Tx,
+  job: DeadJobInfo,
+  run: RunRecord,
+  attempt: StepExecutionRecord | null,
+  type: string | null,
+  now: Date,
+  deps: Dependencies,
+): Promise<void> {
+  if (type !== 'reply_comment' || (attempt !== null && attempt.status !== 'failed')) return;
+  const definition = (await getVersionById(tx, run.automationVersionId))?.definition;
+  const steps =
+    typeof definition === 'object' && definition !== null && 'steps' in definition
+      ? definition.steps
+      : null;
+  const rawStep: unknown = Array.isArray(steps) ? steps[run.cursor] : null;
+  const rawId =
+    typeof rawStep === 'object' && rawStep !== null && 'id' in rawStep ? rawStep.id : null;
+  const validId = typeof rawId === 'string' && rawId.length > 0;
+  if (!validId)
+    deps.log.error(
+      { jobId: job.id, runId: run.id, cursor: run.cursor },
+      'dead reply step has missing raw ID',
+    );
+  // A malformed stored definition cannot supply an ID; keep the cursor visible in its place.
+  const stepId = validId ? rawId : `missing-step-id:${String(run.cursor)}`;
+  if (job.dedupeKey === null) throw new Error(`onDead: missing send key for job ${job.id}`);
+  await recordDeadReplyUnknown(tx, {
+    runId: run.id,
+    cursorSeq: run.cursorSeq,
+    stepId,
+    sendKey: job.dedupeKey,
+    now,
+  });
+}
+
 async function settleStep(
   tx: Tx,
   job: DeadJobInfo,
@@ -148,32 +189,7 @@ async function settleStep(
   if (type !== 'reply_comment' && type !== 'send_message' && type !== 'collect_input') {
     deps.log.error({ jobId: job.id, runId: run.id }, 'dead step has missing or unknown type');
   }
-  if (type === 'reply_comment' && (attempt === null || attempt.status === 'failed')) {
-    const definition = (await getVersionById(tx, run.automationVersionId))?.definition;
-    const steps =
-      typeof definition === 'object' && definition !== null && 'steps' in definition
-        ? definition.steps
-        : null;
-    const rawStep: unknown = Array.isArray(steps) ? steps[run.cursor] : null;
-    const rawId =
-      typeof rawStep === 'object' && rawStep !== null && 'id' in rawStep ? rawStep.id : null;
-    const validId = typeof rawId === 'string' && rawId.length > 0;
-    if (!validId)
-      deps.log.error(
-        { jobId: job.id, runId: run.id, cursor: run.cursor },
-        'dead reply step has missing raw ID',
-      );
-    // A malformed stored definition cannot supply an ID; keep the cursor visible in its place.
-    const stepId = validId ? rawId : `missing-step-id:${String(run.cursor)}`;
-    if (job.dedupeKey === null) throw new Error(`onDead: missing send key for job ${job.id}`);
-    await recordDeadReplyUnknown(tx, {
-      runId: run.id,
-      cursorSeq: run.cursorSeq,
-      stepId,
-      sendKey: job.dedupeKey,
-      now,
-    });
-  }
+  await recordReplyIfNeeded(tx, job, run, attempt, type, now, deps);
   if (
     type === 'reply_comment' ||
     (unknown && (type === 'send_message' || type === 'collect_input'))

@@ -660,6 +660,57 @@ it('checks a promoted wait window after a blocked dead-letter settlement', async
 });
 
 describe('ADR-0001 public reply dead outcomes', () => {
+  it.each(['no attempt', 'failed attempt'] as const)(
+    'records unknown without advancing when cancellation is pending and there is %s',
+    async (attempt) => {
+      await setup([
+        { id: 'ack', type: 'reply_comment' },
+        { id: 'next', type: 'send_message' },
+      ]);
+      const key = `step:${runId}:0`;
+      if (attempt === 'failed attempt') {
+        await seedAttempt(key, 'ack', 'dm', 'in_flight');
+        const row = await db.sql
+          .selectFrom('step_executions')
+          .select('id')
+          .where('send_key', '=', key)
+          .executeTakeFirstOrThrow();
+        await withTx(db.db, (tx) =>
+          finishAttempt(tx, { id: row.id, status: 'failed', errorClass: 'permanent', now }),
+        );
+      }
+      await withTx(db.db, (tx) =>
+        enqueue(tx, {
+          kind: 'cancel_runs',
+          body: {
+            automationVersionId: versionId,
+            requestId: 'cancel',
+            requestedAt: new Date(now.getTime() + 1000).toISOString(),
+          },
+          dedupeKey: `cancel:${versionId}:cancel`,
+          accountId: 'acct',
+          envelope: { accountId: 'acct' },
+          runAt: new Date(now.getTime() + 60000),
+          now,
+        }),
+      );
+      await deadStep();
+      expect(
+        await db.sql
+          .selectFrom('step_outcomes')
+          .select(['step_id', 'status'])
+          .where('run_id', '=', runId)
+          .executeTakeFirst(),
+      ).toEqual({ step_id: 'ack', status: 'unknown' });
+      expect(
+        await db.sql
+          .selectFrom('runs')
+          .select(['status', 'cursor'])
+          .where('id', '=', runId)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: 'active', cursor: 0 });
+    },
+  );
   it('records an explicit unknown outcome without fabricating a send attempt', async () => {
     await setup([
       { id: 'ack', type: 'reply_comment', invalid: true },
