@@ -17,8 +17,15 @@ import type { Config } from './config.ts';
 import { createJobHandlers, registerAllOnDead } from './handlers.ts';
 import { manageWorkerPool } from './worker-pool.ts';
 
-const prefix = `${randomUUID().slice(0, 8)}-`;
+const prefix = `${randomUUID()}-`;
 let gatewaySequence = 0;
+
+export class WorkerShutdownTimeout extends Error {
+  constructor(timeoutMs: number) {
+    super(`worker shutdown exceeded ${String(timeoutMs)}ms`);
+    this.name = 'WorkerShutdownTimeout';
+  }
+}
 
 export function assertSendHooks(registered: readonly string[]): void {
   const missing = SEND_KINDS.filter((kind) => !registered.includes(kind));
@@ -98,18 +105,47 @@ export async function buildWorker(deps: {
   let closing: Promise<void> | undefined;
   function shutdown(): Promise<void> {
     closing ??= (async () => {
-      try {
-        await runner.drain(config.runner.drainTimeoutMs, config.runner.drainAbortMarginMs);
-      } finally {
-        try {
-          const closed = new Promise<void>((resolve, reject) =>
-            server.close((err) => (err ? reject(err) : resolve())),
+      const closed = new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+      server.closeAllConnections();
+      const cleanup = Promise.allSettled([
+        closed,
+        (async () => {
+          try {
+            await runner.drain(config.runner.drainTimeoutMs, config.runner.drainAbortMarginMs);
+          } finally {
+            await managedPool.close();
+          }
+        })(),
+      ]).then((results) => {
+        const errors = results.filter((result) => result.status === 'rejected');
+        if (errors.length > 0) {
+          throw new AggregateError(
+            errors.map((result): unknown => result.reason as unknown),
+            'worker cleanup failed',
           );
-          server.closeAllConnections();
-          await closed;
-        } finally {
-          await managedPool.close();
         }
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          // Stop outstanding checkouts even if drain is still blocked.
+          void managedPool
+            .close()
+            .catch((err: unknown) =>
+              log.error(
+                { errorClass: err instanceof Error ? err.name : typeof err },
+                'worker pool close failed',
+              ),
+            );
+          reject(new WorkerShutdownTimeout(config.runner.drainTimeoutMs));
+        }, config.runner.drainTimeoutMs);
+      });
+      try {
+        await Promise.race([cleanup, deadline]);
+      } finally {
+        clearTimeout(timer);
       }
     })();
     return closing;

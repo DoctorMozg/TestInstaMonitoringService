@@ -2,7 +2,7 @@ import { systemClock } from '#clock/clock';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createPools } from './pools.ts';
-import { buildWorker, createGateway } from './worker-app.ts';
+import { buildWorker, createGateway, WorkerShutdownTimeout } from './worker-app.ts';
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env, 'worker');
@@ -27,6 +27,7 @@ async function main(): Promise<void> {
           { errorClass: err instanceof Error ? err.name : typeof err },
           'worker shutdown failed',
         );
+        if (err instanceof WorkerShutdownTimeout) process.exit(1);
         process.exitCode = 1;
       },
     );

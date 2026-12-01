@@ -6,7 +6,12 @@ import { FakeClock } from '../../tests/support/fake-clock.ts';
 import { startTestDatabase } from '../../tests/support/postgres.ts';
 import { SEND_KINDS } from '#jobs/kinds';
 import { loadConfig } from './config.ts';
-import { assertSendHooks, buildWorker, createGateway } from './worker-app.ts';
+import {
+  assertSendHooks,
+  buildWorker,
+  createGateway,
+  WorkerShutdownTimeout,
+} from './worker-app.ts';
 
 const config = {
   ...loadConfig({ DATABASE_URL: 'postgres://localhost/test', PLATFORM_ADAPTER: 'fake' }, 'worker'),
@@ -116,6 +121,50 @@ describe('worker composition', () => {
       await database.stop();
     }
   });
+  it('bounds shutdown when pool teardown stalls', async () => {
+    const pool = new pg.Pool({ connectionString: config.databaseUrl });
+    const end = pool.end.bind(pool);
+    let releaseEnd: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseEnd = resolve;
+    });
+    let endCalled = false;
+    Object.defineProperty(pool, 'end', {
+      configurable: true,
+      value: () => {
+        endCalled = true;
+        return gate.then(() => end());
+      },
+    });
+    const worker = await buildWorker({
+      config: {
+        ...config,
+        runner: { ...config.runner, drainTimeoutMs: 100, drainAbortMarginMs: 20 },
+      },
+      pool,
+      clock,
+      log,
+      gateway: createGateway(config, clock),
+    });
+    try {
+      const result = await Promise.race([
+        worker.shutdown().then(
+          () => 'closed',
+          (err: unknown) => (err instanceof WorkerShutdownTimeout ? 'deadline' : 'other error'),
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 1000)),
+      ]);
+      expect(result).toBe('deadline');
+      expect(endCalled).toBe(true);
+      await expect(fetch(`http://127.0.0.1:${worker.healthPort}/healthz`)).rejects.toThrow(
+        'fetch failed',
+      );
+    } finally {
+      releaseEnd();
+      await gate;
+      delete (pool as { end?: typeof pool.end }).end;
+    }
+  });
   it('uses a prefixed fake gateway and refuses the unbuilt integration', async () => {
     const gateway = createGateway(config, clock);
     const result = await gateway.sendMessage(
@@ -126,7 +175,9 @@ describe('worker composition', () => {
       { accountId: 'a', recipientIgsid: 'b', text: 'c' },
       new AbortController().signal,
     );
-    expect(result.messageId).toMatch(/^[0-9a-f]{8}-[0-9]+-fake-mid-1$/);
+    expect(result.messageId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-[0-9]+-fake-mid-1$/,
+    );
     expect(other.messageId).not.toBe(result.messageId);
     let reads = 0;
     const instrumentedClock = {

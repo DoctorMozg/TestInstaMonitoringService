@@ -3,7 +3,7 @@ import { buildApi } from './api-app.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createPools } from './pools.ts';
-import { buildWorker, createGateway } from './worker-app.ts';
+import { buildWorker, createGateway, WorkerShutdownTimeout } from './worker-app.ts';
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env, 'dev');
@@ -14,6 +14,17 @@ async function main(): Promise<void> {
     throw new Error('dev pools are missing');
   let api: Awaited<ReturnType<typeof buildApi>> | undefined;
   let worker: Awaited<ReturnType<typeof buildWorker>> | undefined;
+  const workerPool = pool;
+  function shutdownWorker(): Promise<void> {
+    const shutdown = worker === undefined ? workerPool.end() : worker.shutdown();
+    return shutdown.catch((err: unknown) => {
+      if (err instanceof WorkerShutdownTimeout) {
+        log.error({ errorClass: err.name }, 'dev worker shutdown timed out');
+        process.exit(1);
+      }
+      throw err;
+    });
+  }
   try {
     api = await buildApi({ config, pools: { ingest, management }, clock: systemClock, log });
     worker = await buildWorker({ config, pool, clock: systemClock, log, gateway });
@@ -22,14 +33,13 @@ async function main(): Promise<void> {
   } catch (err) {
     await Promise.allSettled([
       api === undefined ? Promise.all([ingest.end(), management.end()]) : api.shutdown(),
-      worker === undefined ? pool.end() : worker.shutdown(),
+      shutdownWorker(),
     ]);
     throw err;
   }
   const runningApi = api;
-  const runningWorker = worker;
   process.once('SIGTERM', () => {
-    void Promise.all([runningApi.shutdown(), runningWorker.shutdown()]).then(
+    void Promise.all([runningApi.shutdown(), shutdownWorker()]).then(
       () => {
         process.exitCode = 0;
       },
