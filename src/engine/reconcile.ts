@@ -103,6 +103,16 @@ async function prepare(
       if (run === null) throw new Error(`sendWithReconcile: run ${req.run.id} not found`);
       await fence(deps, req, tx);
       if (run.status !== 'active' || run.cursorSeq !== req.cursorSeq) {
+        const key = req.job.dedupeKey;
+        if (key === null || key === '')
+          throw new RangeError('sendWithReconcile: job dedupeKey required');
+        const attempt = await latestBySendKey(tx, key);
+        if (
+          attempt?.status === 'in_flight' &&
+          !(await markInFlightUnknown(tx, { id: attempt.id, now: deps.clock.now() }))
+        )
+          throw new StaleReconcile();
+        await fence(deps, req, tx);
         if ((await complete(tx, lease, deps.clock.now())) !== 'ok') throw new StaleReconcile();
         return { kind: 'done' };
       }

@@ -14,8 +14,10 @@ import { ENGINE_EXECUTORS } from '../executors/index.ts';
 import { closeWait } from '#waits/closer';
 import { PostCommit } from '#shared/post-commit';
 import { metrics } from '#shared/metrics';
+import { textHash } from '#shared/text';
 import { withTx } from '#db/connection';
 import { insertRun, type RunRecord } from '#db/runs';
+import { insertInFlight } from '#db/step-executions';
 import { activate } from '#jobs/activate';
 import { claim } from '#jobs/claim';
 import { enqueue } from '#jobs/enqueue';
@@ -423,6 +425,127 @@ describe('ADR-0005 guards and cancelled jobs', () => {
           .executeTakeFirstOrThrow()
       ).status,
     ).toBe('done');
+  });
+  it.each([false, true])(
+    'a cancelled run settles only its own in-flight attempt with stale lease %s',
+    async (staleLease) => {
+      const ownId = randomUUID();
+      const otherId = randomUUID();
+      await withTx(db.db, async (tx) => {
+        for (const [id, sendKey] of [
+          [ownId, job.dedupeKey],
+          [otherId, 'other-send-key'],
+        ] as const) {
+          if (sendKey === null) throw new Error('missing send key');
+          await insertInFlight(tx, {
+            id,
+            runId: run.id,
+            stepId: 'ack',
+            cursorSeq: 0,
+            sendKey,
+            attempt: 1,
+            channel: 'public_reply',
+            renderedTextHash: textHash('ack'),
+            now: NOW,
+          });
+        }
+      });
+      await db.sql
+        .updateTable('runs')
+        .set({ status: 'cancelled', end_reason: 'cancelled', ended_at: NOW })
+        .where('id', '=', run.id)
+        .execute();
+      if (staleLease)
+        await db.sql
+          .updateTable('jobs')
+          .set({ lease_token: randomUUID() })
+          .where('id', '=', job.id)
+          .execute();
+      await execute();
+      const attempts = await db.sql
+        .selectFrom('step_executions')
+        .select(['id', 'status', 'finished_at'])
+        .where('run_id', '=', run.id)
+        .execute();
+      expect(attempts.find((entry) => entry.id === ownId)).toMatchObject({
+        status: staleLease ? 'in_flight' : 'unknown',
+        finished_at: staleLease ? null : NOW,
+      });
+      expect(attempts.find((entry) => entry.id === otherId)?.status).toBe('in_flight');
+      expect(
+        (
+          await db.sql
+            .selectFrom('jobs')
+            .select('status')
+            .where('id', '=', job.id)
+            .executeTakeFirstOrThrow()
+        ).status,
+      ).toBe(staleLease ? 'running' : 'done');
+      expect(fake.calls).toHaveLength(0);
+    },
+  );
+  it('rolls back the orphan settlement when the lease expires while the attempt is locked', async () => {
+    const id = randomUUID();
+    if (job.dedupeKey === null) throw new Error('missing send key');
+    await withTx(db.db, (tx) =>
+      insertInFlight(tx, {
+        id,
+        runId: run.id,
+        stepId: 'ack',
+        cursorSeq: 0,
+        sendKey: job.dedupeKey as string,
+        attempt: 1,
+        channel: 'public_reply',
+        renderedTextHash: textHash('ack'),
+        now: NOW,
+      }),
+    );
+    await db.sql
+      .updateTable('runs')
+      .set({ status: 'cancelled', end_reason: 'cancelled', ended_at: NOW })
+      .where('id', '=', run.id)
+      .execute();
+    const blocker = await db.pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT id FROM step_executions WHERE id = $1 FOR UPDATE', [id]);
+      const pid = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      if (pid === undefined) throw new Error('missing blocker pid');
+      const pending = execute();
+      await vi.waitFor(async () => {
+        const waiters = await db.pool.query<{ blocked: boolean }>(
+          'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+          [pid],
+        );
+        expect(waiters.rows[0]?.blocked).toBe(true);
+      });
+      clock.advance(61000);
+      await blocker.query('COMMIT');
+      await pending;
+      expect(
+        (
+          await db.sql
+            .selectFrom('step_executions')
+            .select('status')
+            .where('id', '=', id)
+            .executeTakeFirstOrThrow()
+        ).status,
+      ).toBe('in_flight');
+      expect(
+        (
+          await db.sql
+            .selectFrom('jobs')
+            .select('status')
+            .where('id', '=', job.id)
+            .executeTakeFirstOrThrow()
+        ).status,
+      ).toBe('running');
+      expect(fake.calls).toHaveLength(0);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
   });
   it('a job cancelled after its first read does not send', async () => {
     let enter: (() => void) | undefined;

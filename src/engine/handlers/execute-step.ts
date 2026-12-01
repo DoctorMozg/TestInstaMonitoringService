@@ -4,12 +4,16 @@ import { upcast } from '#automations/upcast';
 import { getVersionById } from '#db/automations';
 import { withTx } from '#db/connection';
 import { getRun } from '#db/runs';
+import { latestBySendKey, markInFlightUnknown } from '#db/step-executions';
+import { heartbeat } from '#jobs/heartbeat';
 import { complete, release } from '#jobs/results';
 import type { JobHandler } from '#jobs/runner';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
 import { ENGINE_EXECUTORS } from '../executors/index.ts';
 import type { SendDeps } from '../send.ts';
+
+class LeaseLost extends Error {}
 
 const bodySchema = z.object({
   runId: z.string().min(1),
@@ -22,8 +26,27 @@ export function createExecuteStepHandler(deps: SendDeps): JobHandler {
     const run = await withTx(deps.db, (tx) => getRun(tx, parsed.runId));
     if (run === null) throw new Error(`execute_step: run ${parsed.runId} missing`);
     if (run.status !== 'active' || run.cursorSeq !== parsed.cursorSeq) {
-      const result = await withTx(deps.db, (tx) => complete(tx, lease, deps.clock.now()));
-      if (result === 'lease_lost') deps.log.warn({ jobId: job.id }, 'step no-op lease lost');
+      try {
+        await withTx(deps.db, async (tx) => {
+          if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal })))
+            throw new LeaseLost();
+          const key = job.dedupeKey;
+          if (key === null || key === '')
+            throw new RangeError('execute_step: job dedupeKey required');
+          const attempt = await latestBySendKey(tx, key);
+          if (
+            attempt?.status === 'in_flight' &&
+            !(await markInFlightUnknown(tx, { id: attempt.id, now: deps.clock.now() }))
+          )
+            throw new Error(`execute_step: in-flight attempt ${attempt.id} moved`);
+          if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal })))
+            throw new LeaseLost();
+          if ((await complete(tx, lease, deps.clock.now())) !== 'ok') throw new LeaseLost();
+        });
+      } catch (error) {
+        if (!(error instanceof LeaseLost)) throw error;
+        deps.log.warn({ jobId: job.id }, 'step no-op lease lost');
+      }
       return;
     }
     const version = await withTx(deps.db, (tx) => getVersionById(tx, run.automationVersionId));

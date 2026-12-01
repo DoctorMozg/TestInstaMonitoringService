@@ -779,7 +779,7 @@ describe('step run fences during reconciliation', () => {
               .where('id', '=', attemptId)
               .executeTakeFirstOrThrow()
           ).status,
-        ).toBe('in_flight');
+        ).toBe('unknown');
         expect((await rows()).job.status).toBe('done');
         expect(onSuccess).not.toHaveBeenCalled();
       } finally {
@@ -813,7 +813,7 @@ describe('step run fences during reconciliation', () => {
         .selectAll()
         .where('id', '=', attemptId)
         .executeTakeFirstOrThrow();
-      expect(attempt.status).toBe('in_flight');
+      expect(attempt.status).toBe('unknown');
       expect((await rows()).job.status).toBe('done');
       expect(onSuccess).not.toHaveBeenCalled();
     },
