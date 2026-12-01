@@ -316,7 +316,7 @@ describe(`${ADR_0006_ENUMS}`, () => {
   it('rejects an empty cancellation request id', async () => {
     expect(
       await outcome(
-        sql`INSERT INTO cancellation_intents (automation_version_id, request_id, requested_at) VALUES (${randomUUID()}::uuid, '', ${T0})`.execute(
+        sql`INSERT INTO cancellation_intents (automation_version_id, request_id, requested_at, cutoff_seq) VALUES (${randomUUID()}::uuid, '', ${T0}, 0)`.execute(
           tdb.sql,
         ),
       ),
@@ -511,6 +511,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       '0002_job_attempt_started',
       '0003_step_outcomes',
       '0004_cancel_intents',
+      '0005_run_order',
     ]);
     expect(await migrateToLatest(db)).toEqual([]);
     const history = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(
@@ -521,6 +522,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       '0002_job_attempt_started',
       '0003_step_outcomes',
       '0004_cancel_intents',
+      '0005_run_order',
     ]);
     const column = await sql<{ default_value: string | null; is_nullable: string }>`
       SELECT column_default AS default_value, is_nullable FROM information_schema.columns
@@ -562,6 +564,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       '0002_job_attempt_started',
       '0003_step_outcomes',
       '0004_cancel_intents',
+      '0005_run_order',
     ]);
     const result = await sql<{ status: string; attempt_started: boolean }>`
       SELECT status, attempt_started FROM jobs ORDER BY status
@@ -579,7 +582,10 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
     await migrateToLatest(db);
     const q = sqlOf(db);
     await sql`DROP TABLE cancellation_intents`.execute(q);
-    await sql`DELETE FROM kysely_migration WHERE name = '0004_cancel_intents'`.execute(q);
+    await sql`ALTER TABLE runs DROP COLUMN creation_seq`.execute(q);
+    await sql`DELETE FROM kysely_migration WHERE name IN ('0004_cancel_intents', '0005_run_order')`.execute(
+      q,
+    );
     const versionId = randomUUID();
     await withTx(db, (tx) =>
       createAutomation(tx, {
@@ -610,7 +616,29 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
         )
         .execute();
     }
-    expect(await migrateToLatest(db)).toEqual(['0004_cancel_intents']);
+    await sql
+      .raw(
+        await readFile(
+          new URL('../../migrations/0004_cancel_intents.sql', import.meta.url),
+          'utf8',
+        ),
+      )
+      .execute(q);
+    await sql`UPDATE kysely_migration SET timestamp = CASE name WHEN '0001_init' THEN '2000-01-01T00:00:00.000Z' WHEN '0002_job_attempt_started' THEN '2000-01-02T00:00:00.000Z' ELSE '2000-01-03T00:00:00.000Z' END`.execute(
+      q,
+    );
+    await sql`INSERT INTO kysely_migration (name, timestamp) VALUES ('0004_cancel_intents', '2000-01-04T00:00:00.000Z')`.execute(
+      q,
+    );
+    const error = asError(await rejectionOf(migrateToLatest(db)));
+    expect(asError(error.cause).message).toContain('resolve pending cancellation intents');
+    expect(error.message).toContain('0005_run_order');
+    const column = await sql<{
+      n: number;
+    }>`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'runs' AND column_name = 'creation_seq'`.execute(
+      q,
+    );
+    expect(column.rows[0]?.n).toBe(0);
     expect(
       await q
         .selectFrom('cancellation_intents')
@@ -632,6 +660,9 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
         .where('request_id', '=', 'queued')
         .execute(),
     ).toEqual([]);
+    await q.updateTable('jobs').set({ status: 'done' }).where('kind', '=', 'cancel_runs').execute();
+    await q.deleteFrom('cancellation_intents').execute();
+    expect(await migrateToLatest(db)).toEqual(['0005_run_order']);
   });
 
   it.each([
@@ -667,7 +698,10 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
     await migrateToLatest(db);
     const q = sqlOf(db);
     await sql`DROP TABLE cancellation_intents`.execute(q);
-    await sql`DELETE FROM kysely_migration WHERE name = '0004_cancel_intents'`.execute(q);
+    await sql`ALTER TABLE runs DROP COLUMN creation_seq`.execute(q);
+    await sql`DELETE FROM kysely_migration WHERE name IN ('0004_cancel_intents', '0005_run_order')`.execute(
+      q,
+    );
     await q
       .insertInto('jobs')
       .values(
@@ -844,6 +878,7 @@ describe('test database helper', () => {
       '0002_job_attempt_started',
       '0003_step_outcomes',
       '0004_cancel_intents',
+      '0005_run_order',
     ]);
   });
 });

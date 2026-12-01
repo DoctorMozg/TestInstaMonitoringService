@@ -9,6 +9,8 @@ export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
   ? ColumnType<S, I | undefined, U>
   : ColumnType<T, T | undefined, T>;
 
+export type Int8 = ColumnType<string, bigint | number | string, bigint | number | string>;
+
 export type Json = JsonValue;
 
 export type JsonArray = JsonValue[];
@@ -60,6 +62,7 @@ export interface AutomationVersions {
 
 export interface CancellationIntents {
   automation_version_id: string;
+  cutoff_seq: Int8;
   request_id: string;
   requested_at: Timestamp;
 }
@@ -135,6 +138,7 @@ export interface Runs {
   context: Generated<Json>;
   context_redacted_at: Timestamp | null;
   created_at: Timestamp;
+  creation_seq: Generated<Int8>;
   cursor: number;
   cursor_seq: number;
   end_reason: string | null;

@@ -10,7 +10,7 @@ import {
   type RunRecord,
 } from '#db/runs';
 import { listWaitsForRun, type WaitRecord } from '#db/waits';
-import { clearCancellationIntent } from '#db/cancellation-intents';
+import { clearCancellationIntent, getCancellationCutoff } from '#db/cancellation-intents';
 import { heartbeat } from '#jobs/heartbeat';
 import { complete, fail, reschedule } from '#jobs/results';
 import type { JobHandler } from '#jobs/runner';
@@ -54,7 +54,17 @@ export function createCancelRunsHandler(deps: SendDeps): JobHandler {
     const parsed = bodySchema.parse(body);
     const requestedAt = new Date(parsed.requestedAt);
     const lease = { id: job.id, leaseToken: job.leaseToken };
-    const query = { automationVersionId: parsed.automationVersionId, createdBefore: requestedAt };
+    const cutoffSeq = await withTx(deps.db, (tx) =>
+      getCancellationCutoff(tx, {
+        versionId: parsed.automationVersionId,
+        requestId: parsed.requestId,
+        requestedAt,
+      }),
+    );
+    const query = {
+      automationVersionId: parsed.automationVersionId,
+      cutoffSeq,
+    };
     const page = await withTx(deps.db, (tx) =>
       listLiveRunsOfVersion(tx, { ...query, limit: PAGE_SIZE }),
     );
@@ -107,8 +117,7 @@ export function createCancelRunsHandler(deps: SendDeps): JobHandler {
             if (
               run === null ||
               run.status !== 'active' ||
-              run.automationVersionId !== parsed.automationVersionId ||
-              run.createdAt >= requestedAt
+              run.automationVersionId !== parsed.automationVersionId
             )
               continue;
             const waits = await liveWaits(tx, run.id);

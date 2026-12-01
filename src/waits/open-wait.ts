@@ -61,7 +61,7 @@ export async function openOrQueueWait(
     (await isCancellationPending(tx, {
       automationId: current.automationId,
       versionId: current.automationVersionId,
-      createdAt: current.createdAt,
+      runId: current.id,
     }))
   ) {
     post.add(() =>

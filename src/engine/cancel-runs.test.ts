@@ -143,8 +143,8 @@ describe('ADR-0003 disable with cancel in-flight', () => {
   it('cancels older runs without releasing their once key and leaves newer runs untouched', async () => {
     const old = await addRun('old', initial, 'once:old');
     const cutoff = new Date(initial.getTime() + 1000);
-    const fresh = await addRun('new', cutoff);
     const key = await enqueueCancel(cutoff);
+    const fresh = await addRun('new', cutoff);
     await runPass();
     expect(
       await db.sql

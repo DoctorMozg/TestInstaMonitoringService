@@ -36,7 +36,6 @@ const ADR_0002_REKEY =
 const T0 = new Date('2026-01-01T00:00:00.000Z');
 const T1 = new Date('2026-01-01T00:05:00.000Z');
 const T2 = new Date('2026-01-01T00:10:00.000Z');
-const T3 = new Date('2026-01-01T00:15:00.000Z');
 const A = randomUUID();
 const V1 = randomUUID();
 const V2 = randomUUID();
@@ -653,10 +652,15 @@ describe(`${ADR_0008_ROW_7}`, () => {
   const R_B = '00000000-0000-4000-8000-000000000001';
 
   // Three live V1 runs before T2, plus one live run at exactly T2, one ended run and one V2 run.
-  async function seedLiveRuns(): Promise<string> {
+  async function seedLiveRuns(): Promise<{ oldestId: string; cutoffSeq: string }> {
     await insert({ id: R_A, now: T1 });
     await insert({ id: R_B, now: T1 });
     const oldest = await insert({ now: T0 });
+    const cutoff = await tdb.sql
+      .selectFrom('runs')
+      .select('creation_seq')
+      .where('id', '=', oldest.id)
+      .executeTakeFirstOrThrow();
     await insert({ now: T2 });
     const ended = await insert({ now: T0 });
     await inTx((tx) =>
@@ -669,16 +673,14 @@ describe(`${ADR_0008_ROW_7}`, () => {
       }),
     );
     await insert({ automationVersionId: V2, now: T0 });
-    return oldest.id;
+    return { oldestId: oldest.id, cutoffSeq: cutoff.creation_seq };
   }
 
-  it('listLiveRunsOfVersion returns active runs of the version before the cutoff in (created_at, id) order', async () => {
-    const oldestId = await seedLiveRuns();
+  it('listLiveRunsOfVersion returns active runs through the sequence cutoff in (created_at, id) order', async () => {
+    const { oldestId, cutoffSeq } = await seedLiveRuns();
     const list = async (limit: number) =>
       (
-        await inTx((tx) =>
-          listLiveRunsOfVersion(tx, { automationVersionId: V1, createdBefore: T2, limit }),
-        )
+        await inTx((tx) => listLiveRunsOfVersion(tx, { automationVersionId: V1, cutoffSeq, limit }))
       ).map((r) => r.id);
 
     expect(await list(10)).toEqual([oldestId, R_B, R_A]);
@@ -687,16 +689,16 @@ describe(`${ADR_0008_ROW_7}`, () => {
   });
 
   it('countLiveRunsOfVersion counts with the same predicate', async () => {
-    await seedLiveRuns();
+    const { cutoffSeq } = await seedLiveRuns();
 
     const n = await inTx((tx) =>
-      countLiveRunsOfVersion(tx, { automationVersionId: V1, createdBefore: T2 }),
+      countLiveRunsOfVersion(tx, { automationVersionId: V1, cutoffSeq }),
     );
 
     expect(n).toBe(3);
   });
 
-  it('EXPLAIN of the listLiveRunsOfVersion query uses runs_active_version_idx with many non-active runs', async () => {
+  it('EXPLAIN of the listLiveRunsOfVersion query uses runs_active_version_creation_seq_idx with many non-active runs', async () => {
     await sql`
       INSERT INTO runs (id, automation_id, automation_version_id, platform, account_id, trigger_comment_id,
                         post_id, contact_igsid, trigger_author_id, trigger_comment_at, trigger_key,
@@ -717,7 +719,7 @@ describe(`${ADR_0008_ROW_7}`, () => {
       if (me === undefined) throw new Error('pg_backend_pid returned no row');
       const live = await listLiveRunsOfVersion(tx, {
         automationVersionId: V1,
-        createdBefore: T3,
+        cutoffSeq: '9223372036854775807',
         limit: 100,
       });
       expect(live).toHaveLength(3);
@@ -736,7 +738,7 @@ describe(`${ADR_0008_ROW_7}`, () => {
       .execute(tdb.sql);
     const nodes = planNodes(rootPlan(rows[0]?.['QUERY PLAN']));
 
-    expect(nodes.some((n) => n.indexName === 'runs_active_version_idx')).toBe(true);
+    expect(nodes.some((n) => n.indexName === 'runs_active_version_creation_seq_idx')).toBe(true);
     expect(nodes.filter((n) => n.nodeType === 'Seq Scan' && n.relation === 'runs')).toEqual([]);
   });
 });

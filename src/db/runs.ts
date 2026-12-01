@@ -125,6 +125,13 @@ async function casOrNull(
 }
 
 export async function insertRun(tx: Tx, run: NewRun): Promise<RunRecord | null> {
+  // Allocate the sequence only after serializing against disable and intent creation.
+  await sqlOf(tx)
+    .selectFrom('automations')
+    .select('id')
+    .where('id', '=', run.automationId)
+    .forShare()
+    .executeTakeFirst();
   // No conflict target, so a duplicate trigger_key and a duplicate once_key both dedupe.
   const row = await sqlOf(tx)
     .insertInto('runs')
@@ -286,36 +293,33 @@ export async function rekeyRunsContact(
 
 export async function listLiveRunsOfVersion(
   tx: Tx,
-  p: { automationVersionId: string; createdBefore: Date; limit: number },
+  p: { automationVersionId: string; cutoffSeq: string; limit: number },
 ): Promise<RunRecord[]> {
   if (!Number.isSafeInteger(p.limit) || p.limit < 1) {
     throw new RangeError(
       `listLiveRunsOfVersion: limit must be a positive integer: ${String(p.limit)}`,
     );
   }
-  const rows = await sqlOf(tx)
+  const query = sqlOf(tx)
     .selectFrom('runs')
     .selectAll()
     .where('status', '=', ACTIVE)
     .where('automation_version_id', '=', p.automationVersionId)
-    .where('created_at', '<', p.createdBefore)
-    .orderBy('created_at')
-    .orderBy('id')
-    .limit(p.limit)
-    .execute();
+    .where('creation_seq', '<=', p.cutoffSeq);
+  const rows = await query.orderBy('created_at').orderBy('id').limit(p.limit).execute();
   return rows.map(toRunRecord);
 }
 
 export async function countLiveRunsOfVersion(
   tx: Tx,
-  p: { automationVersionId: string; createdBefore: Date },
+  p: { automationVersionId: string; cutoffSeq: string },
 ): Promise<number> {
-  const { n } = await sqlOf(tx)
+  const query = sqlOf(tx)
     .selectFrom('runs')
     .select((eb) => eb.fn.countAll<string>().as('n'))
     .where('status', '=', ACTIVE)
     .where('automation_version_id', '=', p.automationVersionId)
-    .where('created_at', '<', p.createdBefore)
-    .executeTakeFirstOrThrow();
+    .where('creation_seq', '<=', p.cutoffSeq);
+  const { n } = await query.executeTakeFirstOrThrow();
   return Number(n);
 }

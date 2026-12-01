@@ -116,7 +116,7 @@ async function prepare(
       (await isCancellationPending(tx, {
         automationId: pendingRun.automationId,
         versionId: pendingRun.automationVersionId,
-        createdAt: pendingRun.createdAt,
+        runId: pendingRun.id,
       }))
     ) {
       await fence(deps, req, tx);

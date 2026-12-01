@@ -92,7 +92,7 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
     await isCancellationPending(tx, {
       automationId: run.automationId,
       versionId: run.automationVersionId,
-      createdAt: run.createdAt,
+      runId: run.id,
     })
   ) {
     if (job.kind === 'execute_step') {

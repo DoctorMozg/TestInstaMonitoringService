@@ -9,11 +9,13 @@ import {
   lockCancellationVersion,
 } from './cancellation-intents.ts';
 import { withTx } from './connection.ts';
+import { insertRun } from './runs.ts';
 
 const at = new Date('2026-01-01T00:00:00Z');
 let db: TestDatabase;
 let automationId: string;
 let versionId: string;
+let runId: string;
 beforeAll(async () => {
   db = await startTestDatabase();
 });
@@ -34,7 +36,31 @@ beforeEach(async () => {
       now: at,
     }),
   );
+  runId = await createRun(at);
 });
+
+async function createRun(now: Date): Promise<string> {
+  const id = randomUUID();
+  await withTx(db.db, (tx) =>
+    insertRun(tx, {
+      id,
+      automationId,
+      automationVersionId: versionId,
+      platform: 'instagram',
+      accountId: 'acct',
+      triggerCommentId: id,
+      triggerParentCommentId: null,
+      postId: 'post',
+      contactIgsid: 'person',
+      triggerAuthorId: 'person',
+      triggerCommentAt: at,
+      triggerKey: id,
+      onceKey: null,
+      now,
+    }),
+  );
+  return id;
+}
 
 async function queue(requestId: string, cutoff: Date): Promise<void> {
   await withTx(db.db, (tx) =>
@@ -54,16 +80,17 @@ describe('durable cancellation intents', () => {
   it('protects only pre-cutoff runs and persists while the job is dead', async () => {
     const cutoff = new Date(at.getTime() + 1000);
     await queue('first', cutoff);
-    const pending = (createdAt: Date) =>
-      withTx(db.db, (tx) => isCancellationPending(tx, { automationId, versionId, createdAt }));
-    expect(await pending(at)).toBe(true);
-    expect(await pending(cutoff)).toBe(false);
+    const laterRun = await createRun(cutoff);
+    const pending = (id: string) =>
+      withTx(db.db, (tx) => isCancellationPending(tx, { automationId, versionId, runId: id }));
+    expect(await pending(runId)).toBe(true);
+    expect(await pending(laterRun)).toBe(false);
     await db.sql
       .updateTable('jobs')
       .set({ status: 'dead', finished_at: cutoff })
       .where('kind', '=', 'cancel_runs')
       .execute();
-    expect(await pending(at)).toBe(true);
+    expect(await pending(runId)).toBe(true);
   });
   it('preserves another request when one intent completes', async () => {
     const first = new Date(at.getTime() + 1000);
@@ -74,9 +101,7 @@ describe('durable cancellation intents', () => {
       clearCancellationIntent(tx, { versionId, requestId: 'first', requestedAt: first }),
     );
     expect(
-      await withTx(db.db, (tx) =>
-        isCancellationPending(tx, { automationId, versionId, createdAt: at }),
-      ),
+      await withTx(db.db, (tx) => isCancellationPending(tx, { automationId, versionId, runId })),
     ).toBe(true);
     expect(await db.sql.selectFrom('cancellation_intents').select('request_id').execute()).toEqual([
       { request_id: 'second' },
@@ -117,7 +142,7 @@ describe('durable cancellation intents', () => {
     await acquired;
     let resolved = false;
     const reader = withTx(db.db, (tx) =>
-      isCancellationPending(tx, { automationId, versionId, createdAt: at }),
+      isCancellationPending(tx, { automationId, versionId, runId }),
     ).then((result) => {
       resolved = true;
       return result;

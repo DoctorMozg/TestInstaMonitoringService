@@ -210,7 +210,8 @@ export async function findPromotableQueued(tx: Tx, key: UserKey): Promise<WaitRe
       AND w.contact_igsid = ${key.igsid} AND w.status = 'queued' AND r.status = 'active'
       AND NOT EXISTS (
         SELECT 1 FROM cancellation_intents AS ci
-        WHERE ci.automation_version_id = r.automation_version_id AND r.created_at < ci.requested_at
+        WHERE ci.automation_version_id = r.automation_version_id
+          AND r.creation_seq <= ci.cutoff_seq
       )
     ORDER BY w.queued_at, w.id LIMIT 1
   `.execute(sqlOf(tx));

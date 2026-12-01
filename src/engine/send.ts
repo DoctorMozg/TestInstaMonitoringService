@@ -136,7 +136,7 @@ async function prepare(
       await isCancellationPending(tx, {
         automationId: run.automationId,
         versionId: run.automationVersionId,
-        createdAt: run.createdAt,
+        runId: run.id,
       })
     ) {
       if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))

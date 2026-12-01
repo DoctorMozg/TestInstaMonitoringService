@@ -21,8 +21,24 @@ export async function insertCancellationIntent(
       automation_version_id: p.versionId,
       request_id: p.requestId,
       requested_at: p.requestedAt,
+      cutoff_seq: sql<string>`(SELECT coalesce(max(creation_seq), 0) FROM runs WHERE automation_version_id = ${p.versionId}::uuid)`,
     })
     .execute();
+}
+
+export async function getCancellationCutoff(
+  tx: Tx,
+  p: { versionId: string; requestId: string; requestedAt: Date },
+): Promise<string> {
+  const row = await sqlOf(tx)
+    .selectFrom('cancellation_intents')
+    .select('cutoff_seq')
+    .where('automation_version_id', '=', p.versionId)
+    .where('request_id', '=', p.requestId)
+    .where('requested_at', '=', p.requestedAt)
+    .executeTakeFirst();
+  if (row === undefined) throw new Error('cancellation: missing or mismatched intent');
+  return row.cutoff_seq;
 }
 
 export async function clearCancellationIntent(
@@ -40,7 +56,7 @@ export async function clearCancellationIntent(
 
 export async function isCancellationPending(
   tx: Tx,
-  p: { automationId: string; versionId: string; createdAt: Date },
+  p: { automationId: string; versionId: string; runId: string },
 ): Promise<boolean> {
   const db = sqlOf(tx);
   const automation = await db
@@ -51,12 +67,13 @@ export async function isCancellationPending(
     .executeTakeFirst();
   if (automation === undefined)
     throw new Error(`cancellation: missing automation ${p.automationId}`);
-  const intent = await db
-    .selectFrom('cancellation_intents')
-    .select('request_id')
-    .where('automation_version_id', '=', p.versionId)
-    .where('requested_at', '>', p.createdAt)
-    .limit(1)
-    .executeTakeFirst();
-  return intent !== undefined;
+  const result = await sql<{ pending: boolean }>`
+    SELECT EXISTS (
+      SELECT 1 FROM cancellation_intents AS ci
+      JOIN runs AS r ON r.id = ${p.runId}::uuid AND r.automation_version_id = ci.automation_version_id
+      WHERE ci.automation_version_id = ${p.versionId}::uuid
+        AND r.creation_seq <= ci.cutoff_seq
+    ) AS pending
+  `.execute(db);
+  return result.rows[0]?.pending ?? false;
 }

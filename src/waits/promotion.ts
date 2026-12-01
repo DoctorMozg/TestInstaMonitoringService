@@ -133,7 +133,7 @@ export async function promoteNext(
       await isCancellationPending(tx, {
         automationId: run.automationId,
         versionId: run.automationVersionId,
-        createdAt: run.createdAt,
+        runId: run.id,
       })
     )
       continue;
