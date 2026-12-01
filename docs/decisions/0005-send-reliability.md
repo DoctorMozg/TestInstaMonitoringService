@@ -169,8 +169,8 @@ success path of that purpose, otherwise a DM makes a new attempt row and `reply_
 without resending. At most one resend without evidence per step: after it, later claims only reconcile
 and never send. A step still without evidence is recorded `unknown` and treated as delivered, with an
 alert: a prompt sets `prompt_sent_at` and starts its timeout, a DM step advances the run. A lead is
-never failed for a send that probably landed, and a step reaches the user at most twice. `claim`
-increments `jobs.attempts` (ADR-0001), so the chain, and a crash loop, end at `max_attempts` (5); a job
+never failed for a send that probably landed, and a step reaches the user at most twice. Committed activation increments `jobs.attempts` (ADR-0001), so repeated activated attempts reach
+`max_attempts` (5); repeated crashes before activation need not consume the budget. A job
 that dies for another reason goes through its `onDead` (ADR-0001), which applies the same rule: a latest
 attempt `unknown` is treated as delivered, and only no attempt or a known failure ends the wait and run.
 

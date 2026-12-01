@@ -135,7 +135,8 @@ Rules:
 - Fencing: a stale holder's `complete`, `fail`, `reschedule` and step-result write affect 0 rows. The
   result transaction calls `complete` first, so the `jobs` row is locked before any state write, and
   the pre-send `in_flight` write is fenced the same way. A heartbeat that returns 0 rows aborts the
-  job through its `AbortSignal` before any platform call is made.
+  job through its `AbortSignal` and prevents a call that has not started; it cannot retract a
+  platform call already in flight.
 - Claim guard: the claim filter is the first guard on paused accounts; `send()` re-checks
   `send_state` and `sends_paused_until` at send time (ADR-0005). A paused account therefore also
   stalls its non-sending `execute_step` jobs. This is accepted: a paused account's runs are
