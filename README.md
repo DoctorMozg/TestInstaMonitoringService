@@ -2,6 +2,34 @@
 
 Backend design for automations that start when someone comments on a customer's social media post. Written in TypeScript.
 
+## Architecture in motion
+
+### 1. From webhook to worker
+
+The Fastify API acknowledges the webhook after PostgreSQL commits the inbox event and its job together. A separate worker polls for jobs.
+
+![A signed webhook flows through the Fastify API and PostgreSQL to the worker.](docs/media/architecture/01-process-topology.gif)
+
+### 2. From comment to conversation
+
+A `pricing` comment starts a versioned run. The run replies publicly, asks for an email in a DM, and resumes when it receives one.
+
+![The pricing comment triggers a public reply, a private email prompt, and a final DM with the link.](docs/media/architecture/02-comment-to-dm.gif)
+
+### 3. One open wait per contact
+
+Automations on the same platform and account share one open wait per contact. When a reply or timeout closes it, the next eligible wait can open.
+
+![Run B queues behind Run A. After a reply or timeout closes Run A's wait, Run B opens its wait and schedules its prompt.](docs/media/architecture/03-reply-correlation.gif)
+
+### 4. Job leases and send recovery
+
+Reserving a job leaves its attempt budget intact until activation. The worker records each send attempt before calling the gateway, and it can reconcile an ambiguous DM using a matching echo.
+
+![A worker reserves and activates a job, records the send attempt, then writes the result under the lease or reconciles an ambiguous DM.](docs/media/architecture/04-send-reliability.gif)
+
+[Read the backend architecture design.](docs/design/0001-backend-architecture.md)
+
 ## Brief
 
 > Assignment brief with the company name removed.
