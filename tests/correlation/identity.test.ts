@@ -210,6 +210,7 @@ describe('identity correlation', () => {
     try {
       await startedPromise;
       for (let i = 2; i <= 5; i++) {
+        h.clock.advance(1);
         await h.comment(`comment${i}`, 'provisional', `post${i}`);
         await h.driver.runKind('process_inbox');
         await h.driver.runKind('execute_step');
@@ -229,6 +230,27 @@ describe('identity correlation', () => {
       release();
     }
     await sending;
+    const secondRun = await database.sql
+      .selectFrom('runs')
+      .selectAll()
+      .where('trigger_comment_id', '=', 'comment2')
+      .executeTakeFirstOrThrow();
+    const secondWait = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('run_id', '=', secondRun.id)
+      .executeTakeFirstOrThrow();
+    expect(secondWait.status).toBe('queued');
+    expect(secondWait.contact_igsid).toBe('bound');
+    expect(
+      (
+        await database.sql
+          .selectFrom('runs')
+          .select('contact_igsid')
+          .where('id', '=', secondRun.id)
+          .executeTakeFirstOrThrow()
+      ).contact_igsid,
+    ).toBe('bound');
     const rebound = await database.sql
       .selectFrom('waits')
       .selectAll()
@@ -263,7 +285,8 @@ describe('identity correlation', () => {
       .where('contact_igsid', '=', 'bound')
       .where('status', '=', 'open')
       .executeTakeFirstOrThrow();
-    expect(queuedIds).toContain(promoted.id);
+    expect(promoted.id).toBe(secondWait.id);
+    expect(promoted.run_id).toBe(secondRun.id);
     expect(
       await database.sql
         .selectFrom('waits')

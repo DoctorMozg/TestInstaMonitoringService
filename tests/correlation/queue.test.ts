@@ -97,18 +97,31 @@ describe('wait correlation', () => {
     await h.driver.drain();
     h.clock.advance(6_000);
     await h.dm('early', 'person', 'early@example.com');
-    await h.driver.drain();
+    const early = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .where('external_id', '=', 'early')
+      .executeTakeFirstOrThrow();
+    expect(early.routing_outcome).toBeNull();
+    h.clock.advance(24_000);
+    await h.driver.runKind('send_prompt');
+    const attempt = await database.sql
+      .selectFrom('step_executions')
+      .selectAll()
+      .where('run_id', '=', queued.run_id)
+      .where('channel', '=', 'private_reply')
+      .executeTakeFirstOrThrow();
+    expect(attempt.started_at.getTime() - early.event_at.getTime()).toBeGreaterThan(5_000);
+    await h.driver.runKind('process_inbox');
     expect(
       (
         await database.sql
           .selectFrom('inbox_events')
           .select('routing_outcome')
-          .where('external_id', '=', 'early')
+          .where('id', '=', early.id)
           .executeTakeFirstOrThrow()
       ).routing_outcome,
     ).toBe('unmatched');
-    h.clock.advance(24_000);
-    await h.driver.drain();
     expect(
       (
         await database.sql
