@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A take-home assignment for Blotato: design the backend for customer-defined automations that start when someone comments on one of the customer's social posts. The reference flow: a comment matches "pricing" → reply to the comment → DM asking for an email → wait for the user's reply → once a valid email arrives, DM a link. The full brief is saved verbatim in `README.md`; leave that section unchanged.
+A take-home assignment to design the backend for customer-defined automations that start when someone comments on one of the customer's social posts. The reference flow: a comment matches "pricing" → reply to the comment → DM asking for an email → wait for the user's reply → once a valid email arrives, DM a link. The assignment brief is in `README.md`.
 
 The reviewer grades **reasoning and engineering decisions**, not whether the design matches their production system. Every design choice needs a stated justification, especially how general or extensible the automation model is.
 

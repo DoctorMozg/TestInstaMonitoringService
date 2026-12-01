@@ -1,12 +1,10 @@
-# Comment-Triggered Automations: Blotato Take-Home
+# Comment-Triggered Automations
 
 Backend design for automations that start when someone comments on a customer's social media post. Written in TypeScript.
 
 ## Brief
 
-> Saved verbatim from the assignment.
-
-Blotato Take Home
+> Assignment brief with the company name removed.
 
 We want to let customers create automations that begin when someone comments on one of their social media posts.
 
