@@ -16,7 +16,6 @@
     "#waits/*": "./src/waits/*.ts",
     "#jobs/*": "./src/jobs/*.ts",
     "#platform/*": "./src/platform/*.ts",
-    "#worker/*": "./src/worker/*.ts",
     "#db/*": "./src/db/*.ts",
     "#clock/*": "./src/clock/*.ts",
     "#shared/*": "./src/shared/*.ts"

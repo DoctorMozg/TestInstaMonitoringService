@@ -12,7 +12,7 @@ const ADR_0003_KEY_SET =
   'ADR-0003: "The key-set check fails worker startup and CI when the registries diverge"';
 const ADR_0005_CHANNEL =
   'ADR-0005: "the first DM-sending step of a run goes out as the private reply to the trigger comment, later DM steps are in-window DMs"';
-const SPEC_DECIDE_ACTION = 'Spec: "`decideAction` maps classes and their port `action`"';
+const ERROR_POLICY = 'ADR-0005: platform error classification';
 
 const ACK: Extract<StepV1, { type: 'reply_comment' }> = {
   id: 'ack',
@@ -143,7 +143,7 @@ const platformError = (errorClass: ErrorClass, action: PauseAction): PlatformErr
     metaMessage: null,
   });
 
-describe(`${SPEC_DECIDE_ACTION}: decideAction`, () => {
+describe(`${ERROR_POLICY}: decideAction`, () => {
   it.each<[ErrorClass, PauseAction, ReturnType<typeof decideAction>]>([
     ['ambiguous', null, 'ambiguous'],
     ['retryable', null, 'retry'],

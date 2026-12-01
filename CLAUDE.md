@@ -45,6 +45,10 @@ Chosen from `.mz/research/2026_11_28_research_automation_backend_strict_ts.md`. 
 ## Commands
 
 - `pnpm install --frozen-lockfile`: install exactly what `pnpm-lock.yaml` pins.
+- `pnpm typecheck` / `pnpm lint` / `pnpm knip`: run the individual type, lint and unused-code checks.
+- `pnpm format` / `pnpm format:check`: write or check formatting.
+- `pnpm check:libs`: type-check the dependency probe.
+- `pnpm check:clock` / `pnpm check:imports`: enforce injected time and module boundaries.
 - `pnpm check:fast`: oxlint plugin check, typecheck, lint, knip, format check, Clock script and import-direction script. The commit hook runs it; no Docker needed.
 - `pnpm check:lint-config`: fail if `.oxlintrc.json` `plugins` drops `eslint` or `oxc`, or if `oxlint --print-config` shows no `oxc/` rules in effect (part of `check:fast`).
 - `pnpm check`: `check:fast` plus `db:types:check`, the Vitest suites and the start checks. CI runs it; needs Docker.
@@ -63,8 +67,8 @@ Notes:
 
 - Local Node is 24.22.1 while `engines` says `>=24.22.3` (no `engine-strict`), so the start checks can't prove the >= 24.22.3 criterion locally. CI uses `.nvmrc` (24.22.3).
 - pre-commit 3.6.2 is installed, so the hooks use `language: system`, the pre-4.4 name of `unsupported`.
-- knip's `exports`, `types`, `enumMembers`, `duplicates` and `subpaths` (unused `#` import-map entries) rules stay at `warn` until the module layout is final, when it is also decided whether `#app/*` stays (the composition root may never be imported).
-- Because `scripts/*.ts` is a knip entry and `scripts/lib-probe.ts` imports every package, knip can't report those packages as unused. Once src imports them, drop the probe from knip entries.
+- knip treats exports, types, enum members, duplicates and unused import-map subpaths as errors. `#app/*` remains because tests use the composition modules; unused `#worker/*` was removed.
+- `scripts/lib-probe.ts` remains a knip entry because `pnpm check:libs` uses it and it alone directly imports `testcontainers`. A separate knip audit excluding the probe found that dependency and the probe file; other dependencies were accounted for.
 - `npm view typescript version` returned 7.0.2 on 2026-11-29; `typescript` is pinned to 7.0.2, `oxlint-tsgolint` to 7.0.2009 and `kysely-codegen` to 0.20.0.
 - Lib probe (`pnpm check:libs`, `scripts/lib-probe.ts`, `skipLibCheck: false`): fastify, kysely, pg + @types/pg, zod, pino, prom-client, vitest, testcontainers, @testcontainers/postgresql, prettier, knip, oxlint, typescript and @types/node pass.
 - kysely-codegen 0.20.0 fails the lib probe with TS2307 for its optional dialect peers `kysely-bun-sqlite` (`dist/introspector/dialects/kysely-bun-sqlite/kysely-bun-sqlite-dialect.d.ts:6`) and `@libsql/kysely-libsql` (`dist/introspector/dialects/libsql/libsql-dialect.d.ts:6`); no other probed package imports it.

@@ -20,7 +20,7 @@ import { RestartTransaction } from '#waits/user-lock';
 import { pickWinner } from './winner.ts';
 
 // Same shape as the waits PromotionConfig, declared here so RoutingDeps carries no waits/ type.
-export type RoutingConfig = {
+type RoutingConfig = {
   skewMs: number;
   queueCap: number;
   promotion: { quietMs: number; skewMs: number };

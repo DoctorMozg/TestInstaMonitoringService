@@ -6,7 +6,7 @@ const ADR_0005_WINDOW_GUARD =
   'ADR-0005: "a private reply needs the trigger comment (`runs.trigger_comment_at`) younger than 7 days, a DM needs `contacts.last_inbound_at` within 24h ... with the 5 s skew margin applied in the stricter direction. A failed guard is `window_closed`"';
 const ADR_0005_EXPIRED =
   'ADR-0005: "A `reply_comment` older than 24h since the trigger comment ... is dropped as `expired`"';
-const PUBLIC_BOUNDARY = 'CLAUDE.md: "Treat each public function as a boundary"';
+const PUBLIC_BOUNDARY = 'checkWindow input validation';
 
 type WindowInput = Parameters<typeof checkWindow>[0];
 type WindowResult = ReturnType<typeof checkWindow>;

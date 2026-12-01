@@ -101,7 +101,6 @@ export const DISABLED_MODES = ['stop_new_runs', 'cancel_in_flight'] as const;
 export type DisabledMode = (typeof DISABLED_MODES)[number];
 
 export const JOB_STATUSES = ['queued', 'running', 'done', 'dead'] as const;
-export type JobStatus = (typeof JOB_STATUSES)[number];
 
 export const JOB_KIND_VALUES = [
   'process_inbox',

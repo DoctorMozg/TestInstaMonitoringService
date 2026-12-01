@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["src/app/*.ts", "scripts/*.ts", "vitest.config.ts"],
+  "entry": ["src/app/*.ts", "scripts/*.ts"],
   "project": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"],
   "ignore": ["tests/scripts/fixtures/**"],
   "ignoreDependencies": ["kysely-codegen"],
@@ -8,10 +8,10 @@
   "rules": {
     "files": "error",
     "dependencies": "error",
-    "exports": "warn",
-    "types": "warn",
-    "enumMembers": "warn",
-    "duplicates": "warn",
-    "subpaths": "warn"
+    "exports": "error",
+    "types": "error",
+    "enumMembers": "error",
+    "duplicates": "error",
+    "subpaths": "error"
   }
 }

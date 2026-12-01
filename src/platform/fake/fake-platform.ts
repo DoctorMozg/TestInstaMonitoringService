@@ -22,7 +22,7 @@ export interface FakeEcho {
   readonly sentAt: Date;
 }
 
-export interface FakeComment {
+interface FakeComment {
   readonly id: string;
   readonly authorId: string;
   readonly text: string;
@@ -30,7 +30,7 @@ export interface FakeComment {
   readonly timestamp: Date;
 }
 
-export interface FakeCommentSeed {
+interface FakeCommentSeed {
   id: string;
   authorId: string;
   text: string;
@@ -38,7 +38,7 @@ export interface FakeCommentSeed {
   timestamp?: Date;
 }
 
-export interface FakeCommentStore {
+interface FakeCommentStore {
   add(seed: FakeCommentSeed): FakeComment;
   get(id: string): FakeComment | undefined;
   repliesOf(commentId: string): FakeComment[];
@@ -46,7 +46,7 @@ export interface FakeCommentStore {
 
 type Input<M extends FakeMethod> = Parameters<PlatformGateway[M]>[0];
 
-export type FakeCall = {
+type FakeCall = {
   [M in FakeMethod]: {
     readonly seq: number;
     readonly method: M;

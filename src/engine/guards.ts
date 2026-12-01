@@ -43,7 +43,7 @@ export function checkWindow(input: WindowInput): WindowResult {
   if (reference === null) return { ok: false, errorClass: window.failure };
   assertValidDate(channel === 'dm' ? 'lastInboundAt' : 'triggerCommentAt', reference);
 
-  // Skew shrinks the window so a clock ahead of Meta's never sends just past the limit.
+  // Skew shrinks the window so our clock lagging behind Meta's cannot send just past the limit.
   const ageMs = now.getTime() - reference.getTime();
   return ageMs < window.limitMs - skewMs ? { ok: true } : { ok: false, errorClass: window.failure };
 }

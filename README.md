@@ -33,12 +33,13 @@ In addition, include a short write-up describing which parts of your solution yo
 
 ## AI use
 
-I worked in Claude Code (Claude Opus 5.5) with my own `mz-*` plugin pipelines: `mz-research-pipe` for research and `mz-gov` (`govern`) for architecture decisions. There is no implementation code yet. The repo holds research, decisions and a design doc.
+I worked in Claude Code (Claude Opus 5.5) with my own `mz-*` plugin pipelines: `mz-research-pipe` for research and `mz-gov` (`govern`) for architecture decisions. Claude and Codex agents subsequently implemented and reviewed the TypeScript backend and tests under my direction.
 
 ### What the AI did
 
 - **Research.** I set the topic. AI web-research agents (deep-research) produced `.mz/research/2026_11_28_research_automation_backend_strict_ts.md`.
 - **Drafting.** AI wrote all eight ADRs in `docs/decisions/` and the design doc `docs/design/0001-backend-architecture.md`.
+- **Implementation.** AI agents wrote the implementation and tests, investigated failures, and reviewed changes; I directed the work and made decisions when tradeoffs arose.
 - **Review.** AI critic panels (alternatives, reversibility, blast radius, assumptions) reviewed each draft. Separate AI audits then checked the ADRs against each other and the design doc against the ADRs. The coverage audit checked 480 claims.
 
 AI also produced, from my prompts, the original architecture proposal the decisions started from (`.mz/task/2026_11_28_govern_program/proposal.md`) and the initial `CLAUDE.md`. The only text I put in by hand is the brief, copied verbatim from the assignment.
@@ -66,3 +67,14 @@ Review caught these:
 - An edit to a signed ADR made before its approval gate. It was reverted.
 
 The decision trail with timestamps is in the `## Decisions` and `## Lessons` sections of `.mz/task/2026_11_28_govern_*/state.md`.
+
+## Designed, not built
+
+- **Instagram adapter:** ADR-0008 row 11 and ADR-0005's error table specify the `ExistingIntegration` shim. Only the fake adapter runs; selecting Instagram fails at startup.
+- **Operator scripts:** ADR-0008 row 16 and its seventh amendment specify `redecode` and `retry-dead`; operators cannot run these scripts in v1.
+- **Load tests:** ADR-0004's load and readiness checks and ADR-0008 row 16's 1,000-entry follow-on are not implemented. Design premises U18, U19 and U34 remain unmeasured and the webhook body limit keeps Fastify's 1 MiB default.
+- **Management operations:** ADR-0008 row 13 and ADR-0005 specify runs, inbox, account, resume, offboard and dead-job routes. `GET /v1/runs`, `GET /v1/runs/:id`, `GET /v1/inbox-events`, `GET /v1/account`, `POST /v1/account/resume`, `POST /v1/account/offboard`, `GET /v1/dead-jobs` and `POST /v1/dead-jobs/:id/retry` are absent; account resume and offboarding require SQL.
+- **Maintenance ticker and retention sweep:** ADR-0008 rows 12 and 17, ADR-0001 retention and ADR-0007 row 5 specify scheduled maintenance. Retention queries are tested but are not scheduled.
+- **Metrics sampler and subscription check:** ADR-0008 rows 9, 17 and 20 and its metric map specify sampled database, queue, wait, pause and subscription gauges. The `db_up`, `db_ping_seconds`, `pg_pool_waiting`, `jobs_*`, `waits_prompt_unsent_1h`, `app_sends_paused`, `pr_backlog_drain_seconds`, `subscription_last_ok_timestamp_seconds` and `sampler_last_run_timestamp_seconds` gauges remain at initial values, so dependent `ops/` alerts are not meaningful; `subscription_check` and `retention_sweep` jobs complete without work.
+
+The proposed, unsigned [job reservation and activation RFC](docs/rfcs/0001-job-reservation-activation.md) conflicts with accepted ADR-0001 pending governance sign-off. Stop and drain all old workers before migrating and starting new ones; activation commits cannot atomically prove handler execution. Before the run-order migration, stop old run creators and cancellation producers and resolve all queued, running and dead cancellation intents.

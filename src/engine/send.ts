@@ -29,7 +29,7 @@ import { decideAction } from './error-policy.ts';
 import { checkWindow } from './guards.ts';
 import { pauseEffects } from './send-errors.ts';
 
-export type SendPurpose = 'step' | 'prompt' | 'retry_prompt';
+type SendPurpose = 'step' | 'prompt' | 'retry_prompt';
 export interface EngineConfig {
   skewMs: number;
   buckets: BucketConfig;
