@@ -109,7 +109,7 @@ What is given:
 
 | ADR | Decision | Status | Covers | Body hash |
 |---|---|---|---|---|
-| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | f1a7f4553a4d |
+| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | 78cd9f068bcd |
 | [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | 80a9bcf807f8 |
 | [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | 04a794135952 |
 | [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | 372906e93e57 |
@@ -117,6 +117,9 @@ What is given:
 | [ADR-0006](../decisions/0006-stack-toolchain.md) | Stack and toolchain | proposed | Node 24.22.3+ type stripping, TS 7 `tsc --noEmit`, Oxlint with tsgolint, Kysely with `.sql` migrations, Fastify 5, Zod 4, Vitest with Testcontainers, Pino and pnpm, with all business time from an injected Clock. | 8a90a26b7707 |
 | [ADR-0007](../decisions/0007-minor-decisions.md) | Minor decisions | proposed | App-generated uuid keys, `text` + `CHECK` enumerations, `timestamptz`, `jsonb` for definitions and payloads, 90-day redaction of collected values, redacted logs, HMAC signature checks, Zod config, health endpoints, step defaults, plain templates, the email validator and gateway-token management auth. | ec070f13d765 |
 | [ADR-0008](../decisions/0008-data-model-and-operations.md) | Data model and operations | proposed | Runs get four statuses with paired end reasons, trigger columns and an end time; accounts, contacts, `inbox_events`, automations and attempts get their keys, columns, `CHECK` lists and indexes; and the operational edges are fixed: `clock/` in the import matrix, `prom-client` pull metrics, non-send retry budgets, no token storage, a leaderless maintenance ticker, the `/v1` management routes, a raw-path step-type read in `onDead`, one ingest statement per webhook request that stores undecodable items instead of failing, the maintenance handlers' module and the `jobs/` operations it calls, `jobs.finished_at`, a per-account subscription-health gauge for active accounts, age gauges exported as timestamps, alerted counters created at 0 at startup, and sampler-alive alerts. | f82407ace143 |
+
+The status column reflects each ADR’s front matter. Historical sign-offs and later amendment approvals are recorded in each linked decision.
+
 ## Context and scope
 
 Customers of a social-media product want automations that start when someone comments on one of
@@ -557,9 +560,9 @@ Queue mechanics (ADR-0001):
   `FOR UPDATE OF jobs SKIP LOCKED`, `ORDER BY priority, run_at`, skipping send kinds of paused
   accounts or while the `'*'` row is paused, and skipping `subscription_check` while the `'*'` row
   is paused (ADR-0008 row 20). It sets a fresh `lease_token`, `lease_until = now + 60 s` and
-  `attempt_started = false` without charging an attempt, then validates the stored payload before
-  dispatch or dead-marking. Malformed payloads take precedence over an exhausted attempt budget;
-  an already exhausted job is marked dead.
+  `attempt_started = false` without charging an attempt, then checks the version-stable envelope
+  and requires a body field. A malformed envelope or absent body takes precedence over an exhausted
+  attempt budget; an already exhausted job is marked dead before job-specific body parsing.
 - Before dispatch, `activate` locks the reservation and checks its id, token, running status,
   unstarted marker and lease against the Clock sampled after the lock, and the worker `AbortSignal`
   (not a run cancellation-intent lookup). It sets the marker and increments `attempts` atomically
@@ -595,9 +598,11 @@ Queue mechanics (ADR-0001):
 - `complete` and the transition to `dead` write `finished_at` from the Clock (ADR-0001, ADR-0008
   row 21).
 - CAS updates assume READ COMMITTED, the Postgres default (ADR-0001).
-- Payloads carry `payload_v` and are Zod-validated at claim; a handler accepts the current and the
-  previous version, and a breaking change, a dedupe-key format change included, is a new `kind`
-  (ADR-0001).
+- Payloads carry `payload_v`. After claim checks the envelope and body presence, the runner uses
+  Zod to validate known kind/version bodies before handler dispatch. An invalid body, missing handler,
+  unknown kind or version takes the compatibility release and 24-hour cap path when the reservation
+  was not already exhausted. A handler accepts the current and previous version, and a breaking
+  change, a dedupe-key format change included, is a new `kind` (ADR-0001).
 - `cancel_runs` is cursorless: each pass selects up to 100 active runs of the version whose
   `creation_seq <= cutoff_seq` and continues through `reschedule` on the same row and key; a pass
   that cancels nothing while covered runs remain calls `fail`. The durable intent blocks covered

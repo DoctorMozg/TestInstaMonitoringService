@@ -21,9 +21,12 @@ or database becomes unavailable before the refund commits.
 - Add `jobs.attempt_started`, a non-null boolean defaulting to `false`. Migration 0002 marks
   existing `running` rows `true`: under the old protocol, their claims already charged an attempt.
 - `claim` reserves an eligible queued job or expired running job under a fresh lease token and
-  sets `attempt_started = false` without incrementing `attempts`. It validates the stored payload;
-  malformed payloads take precedence over an exhausted attempt budget. Jobs already at or above
-  `max_attempts` are marked dead rather than handed to a handler.
+  sets `attempt_started = false` without incrementing `attempts`. It checks the version-stable
+  envelope and requires a body field; a malformed envelope or absent body takes precedence over
+  an exhausted attempt budget. Jobs already at or above `max_attempts` are marked dead rather
+  than handed to a handler. The runner validates a known kind/version body with Zod before dispatch;
+  an invalid body, missing handler, unknown kind or unknown version takes the compatibility release
+  and 24-hour cap path if the reservation was not already exhausted.
 - Before invoking a handler, the worker activates the reservation in a transaction. Activation
   locks the job and checks its id, token, `running` status, unstarted marker and unexpired lease;
   it samples the injected clock after obtaining the lock and checks the worker `AbortSignal` before updating; activation does not look up run cancellation intents.
@@ -74,7 +77,7 @@ required.
 - Concurrent activation, a stale token, an aborted worker signal after a lock wait and lease expiry cannot
   charge a reservation twice or start a handler without successful activation.
 - An exhausted job whose `onDead` hook fails stays eligible for dead-mark retry, not execution;
-  malformed payloads remain visibly dead-lettered.
+  rows with malformed envelopes or absent bodies remain visibly dead-lettered.
 - Release and reschedule refund only activated attempts; a stale lease cannot settle a newer one.
 - Drain during claim or activation does not dispatch a new handler after drain has begun.
 - Migration tests cover both a fresh database and a database with old running leases. Deployment

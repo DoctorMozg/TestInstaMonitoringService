@@ -106,7 +106,7 @@ commit together:
 |---|---|---|
 | `ingest(trx, inboxEvents)` | all `inbox_events` inserts of one webhook request and their `process_inbox` enqueues as one multi-row CTE statement (ADR-0008 row 16); the only write the webhook route makes (ack bound, ADR-0004) | api ingest |
 | `enqueue(trx, job)` | `INSERT ... ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`; a conflict returns "already enqueued", never raises, so the caller's state change is not rolled back | router, engine, management API (`cancel_runs`) |
-| `claim(now, limit)` | `FOR UPDATE OF jobs SKIP LOCKED` over `status = 'queued' AND run_at <= $now` plus `status = 'running' AND lease_until < $now` (reclaim), `ORDER BY priority, run_at`; skips send kinds whose account has `sends_paused_until > now` or `send_state` is `paused_abuse` or `reauth_required`, or while the app-wide `'*'` row is paused (ADR-0005); `subscription_check` is also skipped while the `'*'` row is paused, so maintenance makes no Graph call during an app-wide throttle (ADR-0008 row 20). The filter is an anti-join (`NOT EXISTS` a pausing row), so a send job whose account has no row is claimed and fails `permanent` with an alert instead of stalling; sets a fresh `lease_token`, `lease_until = now + lease` and `attempt_started = false` without incrementing `attempts`, then validates the stored payload before dispatch or dead-marking; malformed payloads take precedence over an exhausted attempt budget, and an already exhausted job is marked dead | worker loop |
+| `claim(now, limit)` | `FOR UPDATE OF jobs SKIP LOCKED` over `status = 'queued' AND run_at <= $now` plus `status = 'running' AND lease_until < $now` (reclaim), `ORDER BY priority, run_at`; skips send kinds whose account has `sends_paused_until > now` or `send_state` is `paused_abuse` or `reauth_required`, or while the app-wide `'*'` row is paused (ADR-0005); `subscription_check` is also skipped while the `'*'` row is paused, so maintenance makes no Graph call during an app-wide throttle (ADR-0008 row 20). The filter is an anti-join (`NOT EXISTS` a pausing row), so a send job whose account has no row is claimed and fails `permanent` with an alert instead of stalling; sets a fresh `lease_token`, `lease_until = now + lease` and `attempt_started = false` without incrementing `attempts`, then checks that the stored payload has a valid version-stable envelope and a body field before dispatch or dead-marking; a malformed envelope or absent body takes precedence over an exhausted attempt budget, and an already exhausted job is marked dead | worker loop |
 | `activate(trx, token)` | locks the reservation, checks id, token, `running` status, unstarted marker and unexpired lease using the Clock sampled after locking, and checks the worker `AbortSignal` (not a run cancellation-intent lookup); success atomically increments `attempts` and sets `attempt_started = true` once. Invoke the handler only after commit and a drain/deadline recheck | worker loop |
 | `complete(trx, token)` / `fail(trx, token, err, { runAt? })` | fenced by id and lease token; 0 rows = lease lost, so the caller rolls back and logs at warn. `fail` keeps the activated attempt, applies per-kind backoff or explicit `runAt` (ADR-0005), and goes `dead` at `max_attempts`; transitions clear the marker | engine |
 | `reschedule(trx, token, runAt)` | same fencing; moves `run_at` and refunds an attempt only if it was activated; `release` follows the same refund rule. The marker is cleared. `cancel_runs` continues through it with `now` on the same row and key | engine (throttle, ADR-0005, `cancel_runs`), router, `retention_sweep` (`worker/maintenance/`, ADR-0008 row 12) |
@@ -161,8 +161,9 @@ Rules:
   (SQLSTATE 40001) is treated as a lost CAS, not an error.
 - Time: all comparisons take `$now` from the injected `Clock` as a bound parameter, and every
   timestamp column is written from it; SQL never calls `now()` (ADR-0006 owns the check script).
-- Payload compatibility: payloads carry `payload_v`; Zod validates at claim. A handler accepts the
-  current and previous version. A breaking change, including a dedupe-key format change (keys are
+- Payload compatibility: payloads carry `payload_v`; claim checks the outer envelope and presence of
+  the body, then the runner validates a known kind/version body with Zod before handler dispatch.
+  A handler accepts the current and previous version. A breaking change, including a dedupe-key format change (keys are
   persisted), is a new `kind`. Migrations are expand-only during a deploy and run before new code
   starts; contract migrations ship one release later. Rollback safety is write-old, read-both: a
   release keeps writing the previous `payload_v` and only reads the new one; the release after it
@@ -170,8 +171,9 @@ Rules:
   (`liveJobsOfVersion`) finds no non-terminal (`queued` or `running`) job of that kind and version, because jobs held by
   paused accounts or long timeouts outlive several releases. The query runs in the pre-deploy step
   beside `pnpm db:migrate` and fails the deploy when it finds one.
-- Unknown kind or version: released with `reschedule(+5 min)` and logged, not dead-lettered, so a
-  mixed-version rollout loses nothing. `first_released_at` is set on the first release and cleared on
+- Unknown kind or version, missing handler, or invalid known-version body: when the reservation is
+  not already exhausted, the runner releases it with `reschedule(+5 min)` and logs the reason, so a
+  mixed-version rollout loses nothing. An exhausted row is dead-marked by claim before body parsing. `first_released_at` is set on the first release and cleared on
   any successful handling; 24 h after it the job goes `dead` with `last_error = unknown_payload_v` and
   an alert, and shows in `listDead`. ADR-0003's strict re-parse failures use the same release and cap.
   A fixture test replays payloads captured from the previous release.
@@ -287,7 +289,7 @@ Testcontainers Postgres tests, Clock injected:
   than 24 h it goes `dead` with `unknown_payload_v` visible in `listDead`; a successful handling
   clears `first_released_at`. Previous-release fixtures run.
 - Reader removal is blocked while a non-terminal job of that kind and version exists.
-- `release` and `reschedule` refund only activated attempts; `fail` keeps an activated attempt; `retryDead` resets to `queued` with `attempts = 0`; `onDead` runs in the marking transaction and its callbacks run only after commit. Concurrent, stale, expired or abort-signalled activation cannot double-charge; drain during claim or activation cannot dispatch; a failed dead hook remains retryable and malformed rows become dead. Migration tests cover fresh and legacy running rows.
+- `release` and `reschedule` refund only activated attempts; `fail` keeps an activated attempt; `retryDead` resets to `queued` with `attempts = 0`; `onDead` runs in the marking transaction and its callbacks run only after commit. Concurrent, stale, expired or abort-signalled activation cannot double-charge; drain during claim or activation cannot dispatch; a failed dead hook remains retryable and rows with malformed envelopes become dead. Migration tests cover fresh and legacy running rows.
 - Claim skips send kinds of paused and `paused_abuse` accounts, and all send kinds while `'*'` is paused.
 - A send kind with no `accounts` row is claimed and ends `permanent` with an alert.
 - A cancel over 250 live runs cancels all 250 through `reschedule` on one row; a pass that cancels nothing while live runs remain calls `fail`.
