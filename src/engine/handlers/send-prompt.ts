@@ -126,6 +126,7 @@ export function createPromptHandler(deps: SendDeps, retry: boolean): JobHandler 
         await markPromptDelivered(tx, {
           wait: current,
           timeoutMs: durationMs(step.timeout),
+          sentAt: result.sentAtFallback ?? now,
           now,
           post,
           log: deps.log,

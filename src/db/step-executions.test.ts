@@ -6,6 +6,7 @@ import { withTx, type Tx } from './connection.ts';
 import {
   countUnknownForStep,
   earliestAttemptStart,
+  earliestUnknownAttemptStart,
   finishAttempt,
   insertFailedGuard,
   insertInFlight,
@@ -379,6 +380,17 @@ describe(`${ADR_0008_ROW_14}`, () => {
     const later = await inFlight({ attempt: 2, now: T0 });
 
     expect(await latest('prompt:w1')).toMatchObject({ id: later.id, attempt: 2 });
+  });
+
+  it('finds the earliest unknown attempt for one send key only', async () => {
+    await inTx((tx) => insertFailedGuard(tx, guard({ now: T0 })));
+    await finished({ sendKey: 'retry:w1:1', now: T1 }, 'unknown');
+    await finished({ sendKey: 'prompt:w1', now: T3, attempt: 3 }, 'unknown');
+    await finished({ sendKey: 'prompt:w1', now: T2, attempt: 2 }, 'unknown');
+    await inFlight({ sendKey: 'prompt:w1', now: T0, attempt: 4 });
+    expect(await inTx((tx) => earliestUnknownAttemptStart(tx, 'prompt:w1'))).toEqual(T2);
+    expect(await inTx((tx) => earliestUnknownAttemptStart(tx, 'missing'))).toBeNull();
+    await expect(inTx((tx) => earliestUnknownAttemptStart(tx, ''))).rejects.toThrow(RangeError);
   });
 
   it('countUnknownForStep counts across send keys of one step of one run', async () => {

@@ -10,12 +10,19 @@ import type { PromotionConfig } from '#waits/promotion';
 
 export async function markPromptDelivered(
   tx: Tx,
-  p: { wait: WaitRecord; timeoutMs: number; now: Date; post: PostCommit; log: Logger },
+  p: {
+    wait: WaitRecord;
+    timeoutMs: number;
+    sentAt: Date;
+    now: Date;
+    post: PostCommit;
+    log: Logger;
+  },
 ): Promise<void> {
   if (!Number.isSafeInteger(p.timeoutMs) || p.timeoutMs <= 0)
     throw new RangeError(`markPromptDelivered: invalid timeoutMs ${String(p.timeoutMs)}`);
-  const timeoutAt = new Date(p.now.getTime() + p.timeoutMs);
-  const wait = await setPromptSent(tx, { id: p.wait.id, promptSentAt: p.now, timeoutAt });
+  const timeoutAt = new Date(p.sentAt.getTime() + p.timeoutMs);
+  const wait = await setPromptSent(tx, { id: p.wait.id, promptSentAt: p.sentAt, timeoutAt });
   if (wait === null) return;
   await enqueue(tx, {
     kind: 'wait_timeout',

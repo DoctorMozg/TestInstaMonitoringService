@@ -8,6 +8,7 @@ import { upsertAccountOnPublish } from '#db/accounts';
 import { createAutomation } from '#db/automations';
 import { withTx } from '#db/connection';
 import { upsertInboundContact } from '#db/contacts';
+import { insertEcho } from '#db/outbound-echoes';
 import { enqueue } from '#jobs/enqueue';
 import { alreadyReplied, code551, windowClosed } from '#platform/fake/scenarios';
 import { metrics } from '#shared/metrics';
@@ -201,7 +202,7 @@ async function retryJob(): Promise<ClaimedJob> {
   return claimJob();
 }
 
-async function unknownPrompt(): Promise<void> {
+async function unknownPrompt(channel: 'dm' | 'private_reply' = 'private_reply'): Promise<void> {
   if (job.dedupeKey === null) throw new Error('missing send key');
   const id = randomUUID();
   await withTx(db.db, async (tx) => {
@@ -212,7 +213,7 @@ async function unknownPrompt(): Promise<void> {
       cursorSeq: 1,
       sendKey: job.dedupeKey as string,
       attempt: 1,
-      channel: 'private_reply',
+      channel,
       renderedTextHash: textHash("What's your email?"),
       now: NOW,
     });
@@ -253,6 +254,7 @@ describe('ADR-0005 prompt outcomes', () => {
         (v) => v.labels['cause'] === 'already_done',
       )?.value ?? 0;
     await unknownPrompt();
+    clock.advance(10000);
     fake.script('sendPrivateReply', alreadyReplied());
     await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });
     expect(
@@ -270,6 +272,21 @@ describe('ADR-0005 prompt outcomes', () => {
     expect(
       await db.sql.selectFrom('jobs').selectAll().where('kind', '=', 'wait_timeout').execute(),
     ).toHaveLength(1);
+  });
+  it('a confirmed resend uses its delivery time after an ambiguous attempt', async () => {
+    await unknownPrompt();
+    clock.advance(10000);
+    fake.comments.add({ id: 'comment', authorId: 'person', text: 'pricing', timestamp: NOW });
+    await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });
+    const wait = await db.sql
+      .selectFrom('waits')
+      .select(['prompt_sent_at', 'timeout_at'])
+      .where('id', '=', waitId)
+      .executeTakeFirstOrThrow();
+    expect(wait).toEqual({
+      prompt_sent_at: clock.now(),
+      timeout_at: new Date(clock.now().getTime() + 86400000),
+    });
   });
   it('a retry prompt is an in-window DM and does not restart the timeout', async () => {
     fake.comments.add({ id: 'comment', authorId: 'person', text: 'pricing', timestamp: NOW });
@@ -532,10 +549,39 @@ describe('ADR-0005 prompt outcomes', () => {
         attempt: 2,
         channel: 'private_reply',
         renderedTextHash: textHash("What's your email?"),
+        now: new Date(NOW.getTime() + 10000),
+      });
+      await finishAttempt(tx, {
+        id,
+        status: 'unknown',
+        errorClass: 'ambiguous',
+        now: new Date(NOW.getTime() + 10000),
+      });
+      const unrelated = randomUUID();
+      await insertInFlight(tx, {
+        id: unrelated,
+        runId,
+        stepId: 'ask',
+        cursorSeq: 1,
+        sendKey: `retry:${waitId}:1`,
+        attempt: 1,
+        channel: 'dm',
+        renderedTextHash: textHash('unrelated'),
+        now: new Date(NOW.getTime() - 60000),
+      });
+      await finishAttempt(tx, {
+        id: unrelated,
+        status: 'unknown',
+        errorClass: 'ambiguous',
         now: NOW,
       });
-      await finishAttempt(tx, { id, status: 'unknown', errorClass: 'ambiguous', now: NOW });
     });
+    clock.advance(25 * 3600000);
+    await db.sql
+      .updateTable('jobs')
+      .set({ lease_until: new Date(clock.now().getTime() + 60000) })
+      .where('id', '=', job.id)
+      .execute();
     await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });
     expect(fake.calls).toHaveLength(0);
     expect(
@@ -547,6 +593,94 @@ describe('ADR-0005 prompt outcomes', () => {
           .executeTakeFirstOrThrow()
       ).prompt_sent_at,
     ).toEqual(NOW);
+    const timeouts = await db.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('kind', '=', 'wait_timeout')
+      .execute();
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]).toMatchObject({
+      run_at: new Date(NOW.getTime() + 86400000),
+      created_at: clock.now(),
+    });
+    const timeoutJob = await claimJob();
+    expect(timeoutJob.kind).toBe('wait_timeout');
+    await createWaitTimeoutHandler(deps())({
+      job: timeoutJob,
+      body: { waitId },
+      signal,
+      clock,
+      log,
+    });
+    expect(
+      await db.sql
+        .selectFrom('waits')
+        .select('status')
+        .where('id', '=', waitId)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'timed_out' });
+  });
+  it('a delayed DM echo starts the timeout from the original attempt', async () => {
+    await db.sql.updateTable('waits').set({ prompt_kind: 'dm' }).where('id', '=', waitId).execute();
+    await unknownPrompt('dm');
+    await withTx(db.db, async (tx) => {
+      if (job.dedupeKey === null) throw new Error('missing send key');
+      const later = randomUUID();
+      await insertInFlight(tx, {
+        id: later,
+        runId,
+        stepId: 'ask',
+        cursorSeq: 1,
+        sendKey: job.dedupeKey,
+        attempt: 2,
+        channel: 'dm',
+        renderedTextHash: textHash("What's your email?"),
+        now: new Date(NOW.getTime() + 3000),
+      });
+      await finishAttempt(tx, {
+        id: later,
+        status: 'unknown',
+        errorClass: 'ambiguous',
+        now: new Date(NOW.getTime() + 3000),
+      });
+      const unrelated = randomUUID();
+      await insertInFlight(tx, {
+        id: unrelated,
+        runId,
+        stepId: 'ask',
+        cursorSeq: 1,
+        sendKey: `retry:${waitId}:1`,
+        attempt: 1,
+        channel: 'dm',
+        renderedTextHash: textHash('unrelated'),
+        now: new Date(NOW.getTime() - 60000),
+      });
+      await finishAttempt(tx, {
+        id: unrelated,
+        status: 'unknown',
+        errorClass: 'ambiguous',
+        now: NOW,
+      });
+    });
+    await withTx(db.db, (tx) =>
+      insertEcho(tx, {
+        id: randomUUID(),
+        mid: 'echo-1',
+        accountId: 'account',
+        recipientIgsid: 'person',
+        textHash: textHash("What's your email?"),
+        sentAt: NOW,
+      }),
+    );
+    clock.advance(10000);
+    await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });
+    expect(fake.calls).toHaveLength(0);
+    const wait = await db.sql
+      .selectFrom('waits')
+      .select(['prompt_sent_at', 'timeout_at'])
+      .where('id', '=', waitId)
+      .executeTakeFirstOrThrow();
+    expect(wait).toEqual({ prompt_sent_at: NOW, timeout_at: new Date(NOW.getTime() + 86400000) });
     expect(
       await db.sql.selectFrom('jobs').selectAll().where('kind', '=', 'wait_timeout').execute(),
     ).toHaveLength(1);

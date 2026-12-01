@@ -226,6 +226,18 @@ export async function latestBySendKey(
   return row === undefined ? null : toStepExecutionRecord(row);
 }
 
+export async function earliestUnknownAttemptStart(tx: Tx, sendKey: string): Promise<Date | null> {
+  if (sendKey === '')
+    throw new RangeError('earliestUnknownAttemptStart: sendKey must not be empty');
+  const row = await sqlOf(tx)
+    .selectFrom('step_executions')
+    .select((eb) => eb.fn.min<Date | null>('started_at').as('earliest'))
+    .where('send_key', '=', sendKey)
+    .where('status', '=', 'unknown')
+    .executeTakeFirstOrThrow();
+  return row.earliest;
+}
+
 export async function earliestAttemptStart(
   tx: Tx,
   p: { runId: string; cursorSeq: number },

@@ -61,6 +61,7 @@ export interface SendRequest {
   text: string;
   waitId?: string;
   retryAfterAmbiguous?: boolean;
+  priorAmbiguousStartedAt?: Date;
 }
 export interface PurposeHandlers {
   onSuccess(
@@ -71,6 +72,7 @@ export interface PurposeHandlers {
       recipientId: string | null;
       alreadyDone: boolean;
       deliveredUnknown: boolean;
+      sentAtFallback?: Date;
     },
     post: PostCommit,
   ): Promise<void>;
@@ -414,6 +416,9 @@ async function settle(
           recipientId,
           alreadyDone: action === 'already_done',
           deliveredUnknown: false,
+          ...(action === 'already_done'
+            ? { sentAtFallback: req.priorAmbiguousStartedAt ?? attempt.startedAt }
+            : {}),
         },
         post,
       );

@@ -3,6 +3,7 @@ import { claimMatchingEcho } from '#db/outbound-echoes';
 import { getRun, lockRun, type RunRecord } from '#db/runs';
 import {
   countUnknownForStep,
+  earliestUnknownAttemptStart,
   latestBySendKey,
   markInFlightUnknown,
   markUnknownSucceeded,
@@ -22,7 +23,7 @@ class StaleReconcile extends Error {}
 
 type Prepared =
   | { kind: 'done' }
-  | { kind: 'send'; retryAfterAmbiguous: boolean }
+  | { kind: 'send'; retryAfterAmbiguous: boolean; priorAmbiguousStartedAt?: Date }
   | { kind: 'read'; attempt: StepExecutionRecord; run: RunRecord };
 
 async function transaction<T>(
@@ -61,6 +62,8 @@ async function finish(
   deliveredUnknown: boolean,
 ): Promise<void> {
   const now = deps.clock.now();
+  const sentAtFallback = await earliestUnknownAttemptStart(tx, attempt.sendKey);
+  if (sentAtFallback === null) throw new StaleReconcile();
   if (!deliveredUnknown) {
     if (
       !(await markUnknownSucceeded(tx, {
@@ -77,7 +80,14 @@ async function finish(
   }
   await handlers.onSuccess(
     tx,
-    { attempt, externalId, recipientId: null, alreadyDone: false, deliveredUnknown },
+    {
+      attempt,
+      externalId,
+      recipientId: null,
+      alreadyDone: false,
+      deliveredUnknown,
+      sentAtFallback,
+    },
     post,
   );
   const lease = await fence(deps, req, tx);
@@ -170,7 +180,11 @@ async function prepare(
       await finish(deps, req, handlers, tx, post, attempt, null, true);
       return { kind: 'done' };
     }
-    return { kind: 'send', retryAfterAmbiguous: req.channel === 'private_reply' };
+    return {
+      kind: 'send',
+      retryAfterAmbiguous: req.channel === 'private_reply',
+      priorAmbiguousStartedAt: attempt.startedAt,
+    };
   });
 }
 
@@ -196,7 +210,13 @@ export async function sendWithReconcile(
     if (prepared.kind === 'send') {
       await runAttempt(
         deps,
-        { ...req, retryAfterAmbiguous: prepared.retryAfterAmbiguous },
+        {
+          ...req,
+          retryAfterAmbiguous: prepared.retryAfterAmbiguous,
+          ...(prepared.priorAmbiguousStartedAt === undefined
+            ? {}
+            : { priorAmbiguousStartedAt: prepared.priorAmbiguousStartedAt }),
+        },
         handlers,
       );
       return;
