@@ -83,6 +83,7 @@ export interface PurposeHandlers {
 
 class StaleLease extends Error {}
 class PrepareChanged extends Error {}
+const PREPARE_RETRY_DELAY_MS = 5_000;
 const addMs = (now: Date, ms: number): Date => new Date(now.getTime() + ms);
 function fenced(result: FencedResult): void {
   if (result === 'lease_lost') throw new StaleLease();
@@ -439,7 +440,17 @@ export async function runAttempt(
       prepared = await prepare(deps, req, handlers, lease, req.job.dedupeKey);
     } catch (error) {
       if (!(error instanceof PrepareChanged) && !(error instanceof RestartTransaction)) throw error;
-      prepared = await prepare(deps, req, handlers, lease, req.job.dedupeKey);
+      try {
+        prepared = await prepare(deps, req, handlers, lease, req.job.dedupeKey);
+      } catch (retryError) {
+        if (!(retryError instanceof PrepareChanged) && !(retryError instanceof RestartTransaction))
+          throw retryError;
+        const runAt = addMs(deps.clock.now(), PREPARE_RETRY_DELAY_MS);
+        const deferred = await withTx(deps.db, (tx) => reschedule(tx, lease, runAt));
+        fenced(deferred);
+        deps.log.info({ jobId: lease.id }, 'send preparation deferred after concurrent change');
+        return;
+      }
     }
     if (prepared === null) return;
     let result: Success | PlatformError;

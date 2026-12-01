@@ -111,8 +111,8 @@ function bucketTerms(
 ): {
   tokens: RawBuilder<unknown>;
   refilledAt: RawBuilder<unknown>;
-  rate: RawBuilder<unknown>;
   level: RawBuilder<unknown>;
+  refillMs: RawBuilder<unknown>;
 } {
   const tokens = sql.ref(BUCKET_COLUMNS[bucket].tokens);
   const refilledAt = sql.ref(BUCKET_COLUMNS[bucket].refilledAt);
@@ -121,9 +121,21 @@ function bucketTerms(
     bucket === 'pr'
       ? sql`(${b.prRefillPerHour}::numeric / 3600)`
       : sql`${b.sendRefillPerSecond}::numeric`;
-  const rate = sql`(${perSecond} * CASE WHEN rate_until > ${now}::timestamptz THEN rate_factor ELSE 1 END)`;
-  const level = sql`least(${capacity}::numeric, ${tokens} + greatest(extract(epoch from (${now}::timestamptz - ${refilledAt}))::numeric, 0) * ${rate})`;
-  return { tokens, refilledAt, rate, level };
+  const discountedSeconds = sql`CASE WHEN rate_until IS NULL THEN 0 ELSE
+    greatest(extract(epoch from (least(${now}::timestamptz, rate_until) - ${refilledAt}))::numeric, 0) END`;
+  const fullSeconds = sql`greatest(extract(epoch from (${now}::timestamptz - greatest(${refilledAt}, coalesce(rate_until, ${refilledAt}))))::numeric, 0)`;
+  const level = sql`least(${capacity}::numeric, ${tokens} + ${perSecond} * (${discountedSeconds} * rate_factor + ${fullSeconds}))`;
+  const deficit = sql`greatest(1 - ${level}, 0)`;
+  const effectiveAt = sql`greatest(${now}::timestamptz, ${refilledAt})`;
+  const lagSeconds = sql`greatest(extract(epoch from (${refilledAt} - ${now}::timestamptz))::numeric, 0)`;
+  const remainingDiscounted = sql`greatest(extract(epoch from (coalesce(rate_until, ${effectiveAt}) - ${effectiveAt}))::numeric, 0)`;
+  const discountedCredit = sql`(${remainingDiscounted} * ${perSecond} * rate_factor)`;
+  const refillMs = sql`ceil(1000 * (${lagSeconds} + CASE
+    WHEN ${deficit} = 0 THEN 0
+    WHEN ${deficit} <= ${discountedCredit} THEN ${deficit} / (${perSecond} * rate_factor)
+    ELSE ${remainingDiscounted} + (${deficit} - ${discountedCredit}) / ${perSecond}
+  END))`;
+  return { tokens, refilledAt, level, refillMs };
 }
 
 export async function upsertAccountOnPublish(
@@ -219,7 +231,7 @@ export async function takeToken(
   assertBuckets('takeToken', p.buckets);
   assertMs('takeToken', 'inactiveRescheduleMs', p.inactiveRescheduleMs);
   const db = sqlOf(tx);
-  const { tokens, refilledAt, rate, level } = bucketTerms(p.bucket, p.buckets, p.now);
+  const { tokens, refilledAt, level, refillMs } = bucketTerms(p.bucket, p.buckets, p.now);
 
   // Settlement can lock an account before pausing the app, so use that order here too.
   const account = await db
@@ -269,7 +281,7 @@ export async function takeToken(
       (SELECT app.sends_paused_until FROM accounts AS app
         WHERE app.platform = ${PLATFORM} AND app.account_id = ${APP_ACCOUNT_ID})
         AS app_paused_until,
-      ceil(greatest(1 - ${level}, 0) * 1000 / ${rate}) AS refill_ms
+      ${refillMs} AS refill_ms
     FROM accounts
     WHERE platform = ${PLATFORM} AND account_id = ${p.accountId}
   `.execute(db);

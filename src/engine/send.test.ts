@@ -26,6 +26,7 @@ import { openOrQueueWait } from '#waits/open-wait';
 import { closeWait } from '#waits/closer';
 import { rebindOnPromptSuccess } from '#waits/rebind';
 import { RestartTransaction } from '#waits/user-lock';
+import * as userLock from '#waits/user-lock';
 import { createFakePlatform, type FakePlatform } from '#platform/fake/fake-platform';
 import {
   beforeWrite,
@@ -730,6 +731,53 @@ describe('ADR-0005 send attempt', () => {
     } finally {
       await blocker.query('ROLLBACK');
       blocker.release();
+    }
+  });
+  it('refunds the last job attempt when repeated preparation restarts occur before a send', async () => {
+    const opened = await withTx(db.db, async (tx) => {
+      await upsertInboundContact(tx, {
+        id: randomUUID(),
+        key: { platform: 'instagram', accountId: 'account', igsid: 'person' },
+        lastInboundAt: NOW,
+      });
+      return openOrQueueWait(tx, {
+        run,
+        stepId: 'ask',
+        promptKind: 'dm',
+        now: NOW,
+        queueCap: 3,
+        post: new PostCommit(),
+        log,
+      });
+    });
+    if (opened.wait === null) throw new Error('wait missing');
+    const existing = await rows();
+    await db.sql
+      .updateTable('jobs')
+      .set({ attempts: existing.job.max_attempts })
+      .where('id', '=', job.id)
+      .execute();
+    const keyLock = vi
+      .spyOn(userLock, 'lockWaitKey')
+      .mockRejectedValue(new RestartTransaction('rekey'));
+    try {
+      await runAttempt(
+        deps(),
+        { ...request(), purpose: 'prompt', channel: 'dm', waitId: opened.wait.id },
+        handlers,
+      );
+      expect(keyLock).toHaveBeenCalledTimes(2);
+      expect(fake.calls).toHaveLength(0);
+      const result = await rows();
+      expect(result.attempts).toHaveLength(0);
+      expect(result.job).toMatchObject({
+        status: 'queued',
+        attempts: existing.job.max_attempts - 1,
+        run_at: new Date(NOW.getTime() + 5000),
+      });
+      expect((await withTx(db.db, (tx) => getAccount(tx, 'account')))?.sendTokens).toBe(10);
+    } finally {
+      keyLock.mockRestore();
     }
   });
   it('drops a prompt closed while the account token is blocked without spending a token', async () => {

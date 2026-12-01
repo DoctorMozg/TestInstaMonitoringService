@@ -284,11 +284,26 @@ describe(`${ADR_0005_LAGGING}`, () => {
     expect(await take(ACCT_A, 'send', T0)).toEqual({
       ok: false,
       reason: 'no_token',
-      retryAt: at(250),
+      retryAt: at(10 * SECOND_MS + 250),
     });
     const after = await read(ACCT_A);
     expect(after.sendTokens).toBe(0.5);
     expect(after.sendRefilledAt).toEqual(at(10 * SECOND_MS));
+  });
+
+  it('accounts for the future refill time and rate transition when the clock lags', async () => {
+    await seed(ACCT_A, {
+      send_tokens: 0.5,
+      send_refilled_at: at(10 * SECOND_MS),
+      rate_factor: 0.5,
+      rate_until: at(10 * SECOND_MS + 200),
+    });
+    expect(await take(ACCT_A, 'send', T0)).toEqual({
+      ok: false,
+      reason: 'no_token',
+      retryAt: at(10 * SECOND_MS + 350),
+    });
+    expect(await take(ACCT_A, 'send', at(10 * SECOND_MS + 350))).toEqual({ ok: true });
   });
 });
 
@@ -351,11 +366,36 @@ describe(`${ADR_0005_REFILL}`, () => {
     });
   });
 
-  it('full rate applies once rate_until is reached', async () => {
+  it('credits half rate through rate_until', async () => {
     await seed(ACCT_A, { send_tokens: 0, rate_factor: 0.5, rate_until: at(SECOND_MS) });
 
     expect(await take(ACCT_A, 'send', at(SECOND_MS))).toEqual({ ok: true });
-    expect((await read(ACCT_A)).sendTokens).toBe(1);
+    expect((await read(ACCT_A)).sendTokens).toBe(0);
+  });
+
+  it.each([
+    { bucket: 'send' as const, retryMs: 875 },
+    { bucket: 'pr' as const, retryMs: 1375 },
+  ])('computes refill across rate_until for $bucket', async ({ bucket, retryMs }) => {
+    await seed(ACCT_A, { send_tokens: 0, pr_tokens: 0, rate_factor: 0.5, rate_until: at(750) });
+    const buckets = { ...BUCKETS, prRefillPerHour: 3600 };
+    const attempt = (now: Date) =>
+      inTx((tx) =>
+        takeToken(tx, {
+          accountId: ACCT_A,
+          bucket,
+          now,
+          buckets,
+          inactiveRescheduleMs: INACTIVE_MS,
+        }),
+      );
+    expect(await attempt(at(500))).toEqual({ ok: false, reason: 'no_token', retryAt: at(retryMs) });
+    expect(await attempt(at(retryMs - 1))).toEqual({
+      ok: false,
+      reason: 'no_token',
+      retryAt: at(retryMs),
+    });
+    expect(await attempt(at(retryMs))).toEqual({ ok: true });
   });
 });
 
