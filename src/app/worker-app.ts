@@ -19,12 +19,21 @@ import { manageWorkerPool } from './worker-pool.ts';
 
 const prefix = `${randomUUID()}-`;
 let gatewaySequence = 0;
+const observedWorkerPools = new WeakSet<pg.Pool>();
 
 export class WorkerShutdownTimeout extends Error {
   constructor(timeoutMs: number) {
     super(`worker shutdown exceeded ${String(timeoutMs)}ms`);
     this.name = 'WorkerShutdownTimeout';
   }
+}
+
+export function observeWorkerPool(pool: pg.Pool, log: Logger): void {
+  if (observedWorkerPools.has(pool)) return;
+  pool.on('error', (err: Error) =>
+    log.error({ pool: 'worker', errorClass: err.name }, 'idle pool error'),
+  );
+  observedWorkerPools.add(pool);
 }
 
 export function assertSendHooks(registered: readonly string[]): void {
@@ -54,9 +63,7 @@ export async function buildWorker(deps: {
   executorKeys?: readonly string[];
 }): Promise<{ start(): void; shutdown(): Promise<void>; healthPort: number }> {
   const { config, pool, clock, log, gateway } = deps;
-  pool.on('error', (err: Error) =>
-    log.error({ pool: 'worker', errorClass: err.name }, 'idle pool error'),
-  );
+  observeWorkerPool(pool, log);
   assertSameStepKeys(STEP_TYPES, deps.executorKeys ?? Object.keys(ENGINE_EXECUTORS));
   initMetricLabels({
     sendStates: SEND_STATES,

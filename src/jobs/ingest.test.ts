@@ -27,7 +27,7 @@ const DATA_SQL = /\b(?:inbox_events|jobs)\b/i;
 const MAX_INGEST_PARAMS = 4;
 const U35_REPETITIONS = 20;
 const U35_BATCH = 600;
-// Batch B starts this many keys later, so U35_BATCH - U35_OFFSET keys are shared.
+// Batch B starts later, so the overlapping keys occur in a different input order.
 const U35_OFFSET = 200;
 const U35_TOTAL = U35_OFFSET + U35_BATCH;
 

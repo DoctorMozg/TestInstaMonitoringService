@@ -10,6 +10,7 @@ import {
   assertSendHooks,
   buildWorker,
   createGateway,
+  observeWorkerPool,
   WorkerShutdownTimeout,
 } from './worker-app.ts';
 
@@ -38,6 +39,38 @@ describe('worker composition', () => {
       }),
     ).rejects.toThrow('wrong');
     await pool.end();
+  });
+  it('logs worker pool errors before startup and only once after worker construction', async () => {
+    const pool = new pg.Pool({ connectionString: config.databaseUrl });
+    const lines: string[] = [];
+    const testLog = pino(
+      {},
+      new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          lines.push(chunk.toString());
+          done();
+        },
+      }),
+    );
+    observeWorkerPool(pool, testLog);
+    pool.emit('error', new Error('before startup'));
+    const worker = await buildWorker({
+      config,
+      pool,
+      clock,
+      log: testLog,
+      gateway: createGateway(config, clock),
+    });
+    try {
+      pool.emit('error', new Error('after startup'));
+      const errors = lines.filter((line) => line.includes('idle pool error'));
+      expect(errors).toHaveLength(2);
+      expect(errors.every((line) => line.includes('"pool":"worker"'))).toBe(true);
+      expect(lines.join('')).not.toContain('before startup');
+      expect(lines.join('')).not.toContain('after startup');
+    } finally {
+      await worker.shutdown();
+    }
   });
   it('serves health and metrics and closes resources on shutdown', async () => {
     const pool = new pg.Pool({ connectionString: config.databaseUrl });

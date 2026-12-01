@@ -3,7 +3,12 @@ import { buildApi } from './api-app.ts';
 import { ConfigError, loadConfig } from './config.ts';
 import { createLogger } from './logger.ts';
 import { createPools } from './pools.ts';
-import { buildWorker, createGateway, WorkerShutdownTimeout } from './worker-app.ts';
+import {
+  buildWorker,
+  createGateway,
+  observeWorkerPool,
+  WorkerShutdownTimeout,
+} from './worker-app.ts';
 
 async function main(): Promise<void> {
   const config = loadConfig(process.env, 'dev');
@@ -12,6 +17,7 @@ async function main(): Promise<void> {
   const { ingest, management, worker: pool } = createPools(config, 'dev');
   if (ingest === undefined || management === undefined || pool === undefined)
     throw new Error('dev pools are missing');
+  observeWorkerPool(pool, log);
   let api: Awaited<ReturnType<typeof buildApi>> | undefined;
   let worker: Awaited<ReturnType<typeof buildWorker>> | undefined;
   const workerPool = pool;
