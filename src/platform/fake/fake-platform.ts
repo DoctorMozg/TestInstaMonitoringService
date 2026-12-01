@@ -10,6 +10,7 @@ export interface FakePlatformOptions {
   alreadyRepliedPattern?: RegExp;
   clock?: Clock;
   pageSize?: number;
+  idPrefix?: string;
 }
 
 export interface FakeEcho {
@@ -238,6 +239,7 @@ class FakePlatformImpl implements FakePlatform {
   readonly #clock: Clock;
   readonly #pattern: RegExp;
   readonly #pageSize: number;
+  readonly #idPrefix: string;
   readonly #queues = new Map<FakeMethod, QueueEntry[]>();
   readonly #listeners: Array<(echo: FakeEcho) => void> = [];
   readonly #pending: FakeEcho[] = [];
@@ -248,10 +250,11 @@ class FakePlatformImpl implements FakePlatform {
   #mids = 0;
   #igsids = 0;
 
-  constructor(clock: Clock, pattern: RegExp, pageSize: number) {
+  constructor(clock: Clock, pattern: RegExp, pageSize: number, idPrefix: string) {
     this.#clock = clock;
     this.#pattern = pattern;
     this.#pageSize = pageSize;
+    this.#idPrefix = idPrefix;
     this.comments = new FakeComments(clock);
     this.gateway = {
       replyToComment: (input, signal) => this.#replyToComment(input, signal),
@@ -510,7 +513,7 @@ class FakePlatformImpl implements FakePlatform {
   }
 
   #sendDm(message: Omit<FakeEcho, 'mid'>, mode: EchoMode): string {
-    const mid = `fake-mid-${String(++this.#mids)}`;
+    const mid = `${this.#idPrefix}fake-mid-${String(++this.#mids)}`;
     const echo: FakeEcho = { ...message, mid, sentAt: new Date(message.sentAt.getTime()) };
     if (mode === 'emit') this.#emit(echo);
     else if (mode !== 'withhold') this.#pending.push(echo);
@@ -525,7 +528,7 @@ class FakePlatformImpl implements FakePlatform {
   #nextCommentId(): string {
     let id: string;
     do {
-      id = `fake-comment-${String(++this.#commentIds)}`;
+      id = `${this.#idPrefix}fake-comment-${String(++this.#commentIds)}`;
     } while (this.comments.get(id) !== undefined);
     return id;
   }
@@ -534,7 +537,7 @@ class FakePlatformImpl implements FakePlatform {
   #generatedRecipient(commentId: string): string {
     const known = this.#generatedRecipients.get(commentId);
     if (known !== undefined) return known;
-    const generated = `fake-igsid-${String(++this.#igsids)}`;
+    const generated = `${this.#idPrefix}fake-igsid-${String(++this.#igsids)}`;
     this.#generatedRecipients.set(commentId, generated);
     return generated;
   }
@@ -590,5 +593,7 @@ export function createFakePlatform(opts: FakePlatformOptions = {}): FakePlatform
     const shown = typeof pattern === 'string' ? JSON.stringify(pattern) : String(pattern);
     throw new TypeError(`alreadyRepliedPattern: expected a RegExp, got ${shown}`);
   }
-  return new FakePlatformImpl(opts.clock ?? new SyntheticClock(), pattern, pageSize);
+  const idPrefix = opts.idPrefix ?? '';
+  if (typeof idPrefix !== 'string') throw new TypeError('idPrefix: expected a string');
+  return new FakePlatformImpl(opts.clock ?? new SyntheticClock(), pattern, pageSize, idPrefix);
 }

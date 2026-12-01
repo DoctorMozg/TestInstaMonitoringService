@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -140,7 +142,7 @@ const recordingHook: OnDeadHook = async (tx, job, now) => {
 
 beforeAll(async () => {
   tdb = await startTestDatabase();
-  registerOnDead('subscription_check', recordingHook);
+  registerOnDead(testDeadHooks, 'subscription_check', recordingHook);
 });
 
 afterAll(async () => {
@@ -170,6 +172,7 @@ function claimAt(
   opts: { limit?: number; leaseMs?: number; db?: Db } = {},
 ): Promise<ClaimedJob[]> {
   return claim(opts.db ?? tdb.db, {
+    hooks: testDeadHooks,
     now,
     limit: opts.limit ?? 50,
     leaseMs: opts.leaseMs ?? LEASE_MS,
@@ -468,6 +471,7 @@ describe(`${ADR_0001_CLAIM}`, () => {
       const { id } = await seedJob({ kind: 'process_inbox' });
 
       const attempt = claim(tdb.db, {
+        hooks: testDeadHooks,
         now: T0,
         limit: 10,
         leaseMs: LEASE_MS,

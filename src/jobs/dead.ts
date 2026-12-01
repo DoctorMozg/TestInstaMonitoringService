@@ -17,7 +17,11 @@ type MarkDeadOutcome = { result: FencedResult; dead?: DeadJobInfo & { reason: De
 
 const ENVELOPE_FIELDS = ['runId', 'waitId', 'accountId'] as const;
 
-const onDeadHooks = new Map<string, OnDeadHook>();
+export type OnDeadRegistry = ReadonlyMap<string, OnDeadHook>;
+
+export function createOnDeadRegistry(): Map<JobKind, OnDeadHook> {
+  return new Map();
+}
 
 function assertValidDate(fn: string, name: string, value: Date): void {
   if (Number.isNaN(value.getTime())) {
@@ -37,7 +41,11 @@ function toEnvelope(value: unknown): JobEnvelope {
   return envelope;
 }
 
-export function registerOnDead(kind: JobKind, hook: OnDeadHook): void {
+export function registerOnDead(
+  onDeadHooks: Map<JobKind, OnDeadHook>,
+  kind: JobKind,
+  hook: OnDeadHook,
+): void {
   if (!Object.hasOwn(KIND_SPECS, kind)) {
     throw new RangeError(`registerOnDead: unknown kind "${kind}"`);
   }
@@ -53,7 +61,7 @@ export function registerOnDead(kind: JobKind, hook: OnDeadHook): void {
 export async function markDead(
   tx: Tx,
   lease: JobLease,
-  p: { reason: DeadReason; lastError: string; now: Date },
+  p: { reason: DeadReason; lastError: string; now: Date; hooks: OnDeadRegistry },
 ): Promise<MarkDeadOutcome> {
   if (!(DEAD_REASONS as readonly string[]).includes(p.reason)) {
     throw new RangeError(`markDead: unknown reason "${p.reason}"`);
@@ -81,7 +89,7 @@ export async function markDead(
 async function markAndSettle(
   tx: Tx,
   lease: JobLease,
-  p: { reason: DeadReason; lastError: string; now: Date },
+  p: { reason: DeadReason; lastError: string; now: Date; hooks: OnDeadRegistry },
 ): Promise<MarkDeadOutcome> {
   const row = await sqlOf(tx)
     .updateTable('jobs')
@@ -110,7 +118,7 @@ async function markAndSettle(
     lastError: p.lastError,
   };
   // Looked up at mark time, so a hook registered after the job was enqueued still runs.
-  const hook = onDeadHooks.get(row.kind);
+  const hook = p.hooks.get(row.kind);
   // Only onDead settles a send job's step, wait and run, and retryDead refuses send kinds, so a
   // missing hook must fail loudly; the savepoint rollback keeps the job running.
   if (hook === undefined && isSendKind(row.kind)) {

@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
@@ -73,8 +75,8 @@ const throwingHook: OnDeadHook = async (tx, job) => {
 
 beforeAll(async () => {
   tdb = await startTestDatabase();
-  registerOnDead('wait_timeout', recordingHook);
-  registerOnDead('cancel_runs', throwingHook);
+  registerOnDead(testDeadHooks, 'wait_timeout', recordingHook);
+  registerOnDead(testDeadHooks, 'cancel_runs', throwingHook);
 });
 
 afterAll(async () => {
@@ -216,7 +218,12 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const lease = await seedRunning({ kind: 'wait_timeout', dedupeKey: 'timeout:w-1' });
 
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     const info: DeadJobInfo = {
@@ -251,6 +258,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     await expect(
       inTx(async (tx) => {
         const result = await markDead(tx, lease, {
+          hooks: testDeadHooks,
           reason: 'max_attempts',
           lastError: 'boom',
           now: T2,
@@ -274,7 +282,14 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const lease = await seedRunning({ kind: 'cancel_runs' });
 
     await expect(
-      inTx((tx) => markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 })),
+      inTx((tx) =>
+        markDead(tx, lease, {
+          hooks: testDeadHooks,
+          reason: 'max_attempts',
+          lastError: 'boom',
+          now: T2,
+        }),
+      ),
     ).rejects.toThrow('hook failed');
 
     expect((await jobRow(lease.id)).status).toBe('running');
@@ -288,10 +303,15 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       lateCalls.push(job);
       return Promise.resolve();
     };
-    registerOnDead('reroute_unmatched', lateHook);
+    registerOnDead(testDeadHooks, 'reroute_unmatched', lateHook);
 
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     expect(result.result).toBe('ok');
@@ -306,7 +326,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       markDead(
         tx,
         { id: lease.id, leaseToken: randomUUID() },
-        { reason: 'max_attempts', lastError: 'boom', now: T2 },
+        { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'boom', now: T2 },
       ),
     );
 
@@ -326,7 +346,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       markDead(
         tx,
         { id, leaseToken: randomUUID() },
-        { reason: 'max_attempts', lastError: 'boom', now: T2 },
+        { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'boom', now: T2 },
       ),
     );
 
@@ -339,10 +359,20 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const lease = await seedRunning({ kind: 'process_inbox' });
 
     const first = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
     const second = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom-2', now: T3 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom-2',
+        now: T3,
+      }),
     );
 
     expect(first.result).toBe('ok');
@@ -358,7 +388,12 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const lease = await seedRunning({ kind: 'process_inbox' });
 
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     expect(result.result).toBe('ok');
@@ -368,9 +403,9 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
   });
 
   it('registering a kind twice throws', () => {
-    registerOnDead('retention_sweep', noopHook);
+    registerOnDead(testDeadHooks, 'retention_sweep', noopHook);
     const again = () => {
-      registerOnDead('retention_sweep', noopHook);
+      registerOnDead(testDeadHooks, 'retention_sweep', noopHook);
     };
 
     expect(again).toThrow(Error);
@@ -385,7 +420,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       return Promise.resolve();
     };
     const register = () => {
-      registerOnDead('wait_timeout', otherHook);
+      registerOnDead(testDeadHooks, 'wait_timeout', otherHook);
     };
     expect(register).toThrow(Error);
     expect(register).not.toThrow(RangeError);
@@ -393,7 +428,12 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
 
     const lease = await seedRunning({ kind: 'wait_timeout' });
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     expect(result.result).toBe('ok');
@@ -403,7 +443,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
 
   it('registering an unknown kind throws', () => {
     const register = () => {
-      registerOnDead('nope' as JobKind, noopHook);
+      registerOnDead(testDeadHooks, 'nope' as JobKind, noopHook);
     };
 
     expect(register).toThrow(RangeError);
@@ -412,7 +452,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
 
   it('registering a non-function hook throws', () => {
     const register = () => {
-      registerOnDead('subscription_check', 'x' as unknown as OnDeadHook);
+      registerOnDead(testDeadHooks, 'subscription_check', 'x' as unknown as OnDeadHook);
     };
 
     expect(register).toThrow(TypeError);
@@ -423,12 +463,22 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const lease = await seedRunning({ kind: 'wait_timeout' });
 
     const badReason = inTx((tx) =>
-      markDead(tx, lease, { reason: 'nope' as DeadReason, lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'nope' as DeadReason,
+        lastError: 'boom',
+        now: T2,
+      }),
     );
     await expect(badReason).rejects.toThrow(RangeError);
     await expect(badReason).rejects.toThrow(/unknown reason "nope"/);
     const badNow = inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: new Date('x') }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: new Date('x'),
+      }),
     );
     await expect(badNow).rejects.toThrow(RangeError);
     await expect(badNow).rejects.toThrow(/now must be a valid Date/);
@@ -451,6 +501,7 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
 
     const result = await inTx((tx) =>
       markDead(tx, lease, {
+        hooks: testDeadHooks,
         reason: 'unknown_payload_v',
         lastError: 'unknown_payload_v',
         now: T2,
@@ -472,7 +523,12 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
     });
 
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     expect(result.result).toBe('ok');
@@ -488,7 +544,12 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
     const lease = await seedRunning({ kind: 'process_inbox', payload });
 
     const result = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
 
     expect(result.result).toBe('ok');
@@ -503,7 +564,12 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     const lease = await seedRunning({ kind: 'wait_timeout', attempts: 10 });
 
     const marked = await inTx((tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'boom', now: T2 }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'boom',
+        now: T2,
+      }),
     );
     expect(marked.result).toBe('ok');
     expect(calls).toHaveLength(1);

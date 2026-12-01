@@ -5,7 +5,7 @@ import { sqlOf, withTx, type Db, type Tx } from '#db/connection';
 import type { Json } from '#db/types';
 import { PostCommit } from '#shared/post-commit';
 import { metrics } from '#shared/metrics';
-import { markDead, type DeadReason } from './dead.ts';
+import { markDead, type DeadReason, type OnDeadRegistry } from './dead.ts';
 import { notPaused } from './pause-filter.ts';
 import type { ClaimedJob, JobEnvelope } from './port.ts';
 
@@ -160,7 +160,13 @@ async function lease(
 
 export async function claim(
   db: Db,
-  { now, limit, leaseMs, log }: { now: Date; limit: number; leaseMs: number; log: Logger },
+  {
+    now,
+    limit,
+    leaseMs,
+    log,
+    hooks,
+  }: { now: Date; limit: number; leaseMs: number; log: Logger; hooks: OnDeadRegistry },
 ): Promise<ClaimedJob[]> {
   assertParams(now, limit, leaseMs);
   const leaseUntil = new Date(now.getTime() + leaseMs);
@@ -172,7 +178,7 @@ export async function claim(
     const rows = await lease(tx, candidates, leaseUntil);
     const byId = new Map(rows.map((r) => [r.id, r]));
 
-    const ctx = { now, log, post };
+    const ctx = { now, log, post, hooks };
     const jobs: ClaimedJob[] = [];
     for (const c of candidates) {
       const row = byId.get(c.id);
@@ -208,14 +214,14 @@ async function markDeadAtClaim(
   tx: Tx,
   row: ClaimedRow,
   mark: { reason: DeadReason; lastError: string },
-  ctx: { now: Date; log: Logger; post: PostCommit },
+  ctx: { now: Date; log: Logger; post: PostCommit; hooks: OnDeadRegistry },
 ): Promise<void> {
   const base = { job_id: row.id, job_kind: row.kind, reason: mark.reason };
   try {
     const outcome = await markDead(
       tx,
       { id: row.id, leaseToken: row.lease_token },
-      { ...mark, now: ctx.now },
+      { ...mark, now: ctx.now, hooks: ctx.hooks },
     );
     if (outcome.dead === undefined) {
       ctx.log.warn(base, 'claim: job lost its lease before markDead');

@@ -3,7 +3,7 @@ import { sqlOf, type Tx } from '#db/connection';
 import { metrics } from '#shared/metrics';
 import type { PostCommit } from '#shared/post-commit';
 import { backoffMs } from './kinds.ts';
-import { markDead, type DeadReason } from './dead.ts';
+import { markDead, type DeadReason, type OnDeadRegistry } from './dead.ts';
 import type { DeadJobInfo, FencedResult, JobLease } from './port.ts';
 
 type SettleOutcome = { result: FencedResult; dead?: DeadJobInfo & { reason: DeadReason } };
@@ -38,12 +38,13 @@ function lockFenced(tx: Tx, lease: JobLease) {
 async function markDeadCounted(
   tx: Tx,
   lease: JobLease,
-  p: { reason: DeadReason; lastError: string; now: Date; post: PostCommit },
+  p: { reason: DeadReason; lastError: string; now: Date; post: PostCommit; hooks: OnDeadRegistry },
 ): Promise<SettleOutcome> {
   const outcome = await markDead(tx, lease, {
     reason: p.reason,
     lastError: p.lastError,
     now: p.now,
+    hooks: p.hooks,
   });
   const dead = outcome.dead;
   if (dead !== undefined) {
@@ -75,9 +76,9 @@ export async function fail(
   tx: Tx,
   lease: JobLease,
   err: { message: string },
-  opts: { now: Date; runAt?: Date; post: PostCommit },
+  opts: { now: Date; runAt?: Date; post: PostCommit; hooks: OnDeadRegistry },
 ): Promise<SettleOutcome> {
-  const { now, runAt, post } = opts;
+  const { now, runAt, post, hooks } = opts;
   assertValidDate('fail', 'now', now);
   if (runAt !== undefined) assertValidDate('fail', 'runAt', runAt);
   if (typeof err.message !== 'string') {
@@ -93,6 +94,7 @@ export async function fail(
       lastError: err.message,
       now,
       post,
+      hooks,
     });
   }
 
@@ -137,9 +139,9 @@ export async function reschedule(tx: Tx, lease: JobLease, runAt: Date): Promise<
 export async function release(
   tx: Tx,
   lease: JobLease,
-  opts: { now: Date; post: PostCommit },
+  opts: { now: Date; post: PostCommit; hooks: OnDeadRegistry },
 ): Promise<SettleOutcome> {
-  const { now, post } = opts;
+  const { now, post, hooks } = opts;
   assertValidDate('release', 'now', now);
 
   const row = await lockFenced(tx, lease);
@@ -155,6 +157,7 @@ export async function release(
       lastError: UNKNOWN_PAYLOAD_V,
       now,
       post,
+      hooks,
     });
   }
 

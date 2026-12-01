@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import pino from 'pino';
@@ -48,7 +50,13 @@ async function event(): Promise<{ eventId: string; context: JobContext }> {
       },
     ]),
   );
-  const [job] = await claim(db.db, { now: NOW, limit: 1, leaseMs: 60_000, log });
+  const [job] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: NOW,
+    limit: 1,
+    leaseMs: 60_000,
+    log,
+  });
   if (!job) throw new Error('expected claimed job');
   const signal = new AbortController().signal;
   const activated = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
@@ -61,6 +69,7 @@ async function event(): Promise<{ eventId: string; context: JobContext }> {
 
 function handler() {
   return createProcessInboxHandler({
+    hooks: testDeadHooks,
     db: db.db,
     clock,
     log,
@@ -83,7 +92,13 @@ describe('inbox dispatcher', () => {
       if (!event) throw new Error('expected decoded event');
       expect(event.eventKind).toBe(kind === 'edit' ? 'message_edit' : kind);
       await withTx(db.db, (tx) => ingest(tx, events));
-      const [job] = await claim(db.db, { now: NOW, limit: 1, leaseMs: 60_000, log });
+      const [job] = await claim(db.db, {
+        hooks: testDeadHooks,
+        now: NOW,
+        limit: 1,
+        leaseMs: 60_000,
+        log,
+      });
       if (!job) throw new Error('expected claimed job');
       const signal = new AbortController().signal;
       const activated = await withTx(db.db, (tx) => activate(tx, job, clock, signal));

@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
@@ -185,6 +187,7 @@ function claimAt(
   opts: { limit?: number; leaseMs?: number } = {},
 ): Promise<ClaimedJob[]> {
   return claim(t.db, {
+    hooks: testDeadHooks,
     now,
     limit: opts.limit ?? 100,
     leaseMs: opts.leaseMs ?? LEASE_MS,
@@ -208,7 +211,7 @@ async function deadJob(
     markDead(
       tx,
       { id, leaseToken: job.leaseToken },
-      { reason: 'max_attempts', lastError: 'test failure', now: finishedAt },
+      { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'test failure', now: finishedAt },
     ),
   );
   if (outcome.result !== 'ok') throw new Error(`fixture markDead lost the lease of ${id}`);

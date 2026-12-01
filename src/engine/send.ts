@@ -1,3 +1,4 @@
+import type { OnDeadRegistry } from '#jobs/dead';
 import type { Logger } from 'pino';
 import type { Clock } from '#clock/clock';
 import { pauseAccountUntil, takeToken, type BucketConfig } from '#db/accounts';
@@ -45,6 +46,7 @@ export interface EngineConfig {
   queueCap: number;
 }
 export interface SendDeps {
+  hooks: OnDeadRegistry;
   db: Db;
   clock: Clock;
   log: Logger;
@@ -462,7 +464,10 @@ async function settle(
               ),
             }
           : { now, post };
-      fenced((await fail(tx, lease, { message: result.errorClass }, opts)).result);
+      fenced(
+        (await fail(tx, lease, { message: result.errorClass }, { ...opts, hooks: deps.hooks }))
+          .result,
+      );
       return;
     }
     if (action === 'fail_terminal' || action === 'reauth_and_fail') {

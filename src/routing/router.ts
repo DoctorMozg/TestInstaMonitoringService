@@ -62,7 +62,7 @@ async function execute(deps: RoutingDeps, ctx: JobContext, route: Route): Promis
     );
     const post = new PostCommit();
     const result = await withTx(deps.db, (tx) =>
-      release(tx, lease, { now: deps.clock.now(), post }),
+      release(tx, lease, { now: deps.clock.now(), post, hooks: deps.hooks }),
     );
     if (result.result === 'lease_lost') {
       post.discard();

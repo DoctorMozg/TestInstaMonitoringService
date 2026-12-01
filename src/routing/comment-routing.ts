@@ -1,3 +1,4 @@
+import type { OnDeadRegistry } from '#jobs/dead';
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -25,7 +26,13 @@ export type RoutingConfig = {
   promotion: { quietMs: number; skewMs: number };
 };
 
-export type RoutingDeps = { db: Db; clock: Clock; log: Logger; config: RoutingConfig };
+export type RoutingDeps = {
+  db: Db;
+  clock: Clock;
+  log: Logger;
+  config: RoutingConfig;
+  hooks: OnDeadRegistry;
+};
 
 // Thrown so the dispatcher releases the whole job (ADR-0003); carries ids and Zod paths, never the definition.
 // release() stores no message, so the dispatcher must log automationId, versionId and issuePaths on release.

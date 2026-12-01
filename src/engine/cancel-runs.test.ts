@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
@@ -49,6 +51,7 @@ beforeEach(async () => {
   automationId = randomUUID();
   fake = createFakePlatform({ clock });
   deps = {
+    hooks: testDeadHooks,
     db: db.db,
     clock,
     log,
@@ -126,7 +129,13 @@ async function enqueueCancel(requestedAt: Date): Promise<string> {
 }
 
 async function runPass(): Promise<void> {
-  const [job] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+  const [job] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: clock.now(),
+    limit: 1,
+    leaseMs: 60000,
+    log,
+  });
   if (job === undefined) throw new Error('expected cancel job');
   const activated = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
   if (activated.status !== 'activated') throw new Error('expected activation');
@@ -290,7 +299,13 @@ describe('ADR-0003 disable with cancel in-flight', () => {
     expect(wait.status).toBe('open');
     fake.comments.add({ id: 'comment-b', authorId: 'person', text: 'pricing', timestamp: initial });
     clock.advance(30000);
-    const [prompt] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+    const [prompt] = await claim(db.db, {
+      hooks: testDeadHooks,
+      now: clock.now(),
+      limit: 1,
+      leaseMs: 60000,
+      log,
+    });
     if (prompt === undefined) throw new Error('expected promoted prompt');
     const activation = await withTx(db.db, (tx) => activate(tx, prompt, clock, signal));
     if (activation.status !== 'activated') throw new Error('expected activation');
@@ -303,7 +318,13 @@ describe('ADR-0003 disable with cancel in-flight', () => {
     });
     expect(fake.calls.filter((call) => call.method === 'sendPrivateReply')).toHaveLength(1);
     clock.advance(30000);
-    const [oldPrompt] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+    const [oldPrompt] = await claim(db.db, {
+      hooks: testDeadHooks,
+      now: clock.now(),
+      limit: 1,
+      leaseMs: 60000,
+      log,
+    });
     if (oldPrompt === undefined) throw new Error('expected cancelled run prompt');
     const oldActivation = await withTx(db.db, (tx) => activate(tx, oldPrompt, clock, signal));
     if (oldActivation.status !== 'activated') throw new Error('expected activation');

@@ -56,7 +56,7 @@ export function createExecuteStepHandler(deps: SendDeps): JobHandler {
     if (!result.ok) {
       const post = new PostCommit();
       const released = await withTx(deps.db, (tx) =>
-        release(tx, lease, { now: deps.clock.now(), post }),
+        release(tx, lease, { now: deps.clock.now(), post, hooks: deps.hooks }),
       );
       if (released.result === 'lease_lost') {
         post.discard();

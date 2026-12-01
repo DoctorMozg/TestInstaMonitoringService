@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -54,6 +56,7 @@ beforeEach(async () => {
 
 function deps() {
   return {
+    hooks: testDeadHooks,
     db: db.db,
     clock,
     log,
@@ -129,7 +132,13 @@ async function seedWait(): Promise<void> {
   });
 }
 async function claimContext(): Promise<JobContext> {
-  const [job] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60_000, log });
+  const [job] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: clock.now(),
+    limit: 1,
+    leaseMs: 60_000,
+    log,
+  });
   if (!job) throw new Error('expected job');
   const signal = new AbortController().signal;
   const result = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
@@ -510,6 +519,7 @@ describe('replaying unmatched messages', () => {
     void holder.catch((error: unknown) => ready.reject(error));
     await ready.promise;
     const runner = createRunner({
+      hooks: testDeadHooks,
       db: db.db,
       clock,
       log,

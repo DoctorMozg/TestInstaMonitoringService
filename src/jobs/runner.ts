@@ -7,7 +7,7 @@ import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
 import { claim } from './claim.ts';
 import { activate } from './activate.ts';
-import type { DeadReason } from './dead.ts';
+import type { DeadReason, OnDeadRegistry } from './dead.ts';
 import { heartbeat } from './heartbeat.ts';
 import { KIND_SPECS, type JobKind } from './kinds.ts';
 import type { ClaimedJob, DeadJobInfo, FencedResult, JobLease } from './port.ts';
@@ -29,6 +29,7 @@ export type RunnerDeps = {
   clock: Clock;
   log: Logger;
   handlers: Partial<Record<JobKind, JobHandler>>;
+  hooks: OnDeadRegistry;
   concurrency: number;
   leaseMs: number;
   heartbeatMs: number;
@@ -134,7 +135,7 @@ function contextFields(job: ClaimedJob): LogFields {
 export function createRunner(deps: RunnerDeps): Runner {
   assertDeps(deps);
   const { db, clock, log, handlers, concurrency, leaseMs, heartbeatMs, wallCapMs } = deps;
-  const { pollMinMs, pollMaxMs } = deps;
+  const { pollMinMs, pollMaxMs, hooks } = deps;
   const renewDeadlineMs = leaseMs - heartbeatMs;
   const retryMs = heartbeatRetryMs(heartbeatMs);
 
@@ -166,7 +167,7 @@ export function createRunner(deps: RunnerDeps): Runner {
   // claimedAt starts before the now that set lease_until, so it is a safe first renewal anchor.
   async function timedClaim(limit: number): Promise<{ jobs: ClaimedJob[]; claimedAt: Stopwatch }> {
     const sw = startStopwatch();
-    const pending = claim(db, { now: clock.now(), limit, leaseMs, log });
+    const pending = claim(db, { now: clock.now(), limit, leaseMs, log, hooks });
     claimsInFlight.add(pending);
     try {
       return { jobs: await pending, claimedAt: sw };
@@ -235,7 +236,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       'job cannot be handled by this worker; releasing it',
     );
     await settleWith(job, 'release', (tx, lease, post) =>
-      release(tx, lease, { now: clock.now(), post }),
+      release(tx, lease, { now: clock.now(), post, hooks }),
     );
   }
 
@@ -374,7 +375,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         }
         if (activation.status === 'exhausted') {
           await settleWith(job, 'fail', (tx, l, post) =>
-            fail(tx, l, { message: 'attempt budget exhausted' }, { now: clock.now(), post }),
+            fail(tx, l, { message: 'attempt budget exhausted' }, { now: clock.now(), post, hooks }),
           );
           return false;
         }
@@ -388,7 +389,7 @@ export function createRunner(deps: RunnerDeps): Runner {
           log.error({ ...jobLogFields(job), err_name: errorName(err) }, 'job handler threw');
           const message = failureMessage(err);
           await settleWith(job, 'fail', (tx, l, post) =>
-            fail(tx, l, { message }, { now: clock.now(), post }),
+            fail(tx, l, { message }, { now: clock.now(), post, hooks }),
           );
         }
         return true;

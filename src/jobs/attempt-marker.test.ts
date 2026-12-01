@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
@@ -70,7 +72,9 @@ describe('attempt marker on job transitions', () => {
     const lease = await seed();
     const post = new PostCommit();
     expect(
-      await withTx(tdb.db, (tx) => fail(tx, lease, { message: 'failure' }, { now: NOW, post })),
+      await withTx(tdb.db, (tx) =>
+        fail(tx, lease, { message: 'failure' }, { hooks: testDeadHooks, now: NOW, post }),
+      ),
     ).toEqual({ result: 'ok' });
     expect(await row(lease.id)).toEqual({ attempt_started: false, attempts: 1, status: 'queued' });
   });
@@ -84,7 +88,9 @@ describe('attempt marker on job transitions', () => {
   it('clears the marker and refunds a released attempt', async () => {
     const lease = await seed();
     const post = new PostCommit();
-    expect(await withTx(tdb.db, (tx) => release(tx, lease, { now: NOW, post }))).toEqual({
+    expect(
+      await withTx(tdb.db, (tx) => release(tx, lease, { hooks: testDeadHooks, now: NOW, post })),
+    ).toEqual({
       result: 'ok',
     });
     expect(await row(lease.id)).toEqual({ attempt_started: false, attempts: 0, status: 'queued' });
@@ -93,7 +99,12 @@ describe('attempt marker on job transitions', () => {
   it('clears the marker on dead and operator retry transitions', async () => {
     const lease = await seed();
     const result = await withTx(tdb.db, (tx) =>
-      markDead(tx, lease, { reason: 'max_attempts', lastError: 'failure', now: NOW }),
+      markDead(tx, lease, {
+        hooks: testDeadHooks,
+        reason: 'max_attempts',
+        lastError: 'failure',
+        now: NOW,
+      }),
     );
     expect(result.result).toBe('ok');
     expect(await row(lease.id)).toEqual({ attempt_started: false, attempts: 1, status: 'dead' });
@@ -112,7 +123,12 @@ describe('attempt marker on job transitions', () => {
     const lease = await seed({ kind: 'send_prompt' });
     await withTx(tdb.db, async (tx) => {
       await expect(
-        markDead(tx, lease, { reason: 'max_attempts', lastError: 'failure', now: NOW }),
+        markDead(tx, lease, {
+          hooks: testDeadHooks,
+          reason: 'max_attempts',
+          lastError: 'failure',
+          now: NOW,
+        }),
       ).rejects.toThrow('no onDead hook');
     });
     expect(await row(lease.id)).toEqual({ attempt_started: true, attempts: 1, status: 'running' });

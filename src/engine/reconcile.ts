@@ -269,7 +269,12 @@ export async function sendWithReconcile(
           tx,
           lease,
           { message: 'reply reconciliation read failed' },
-          { now, runAt: new Date(now.getTime() + deps.config.ambiguousReplyDelayMs), post },
+          {
+            now,
+            runAt: new Date(now.getTime() + deps.config.ambiguousReplyDelayMs),
+            post,
+            hooks: deps.hooks,
+          },
         );
         if (outcome.result !== 'ok') throw new StaleReconcile();
       });

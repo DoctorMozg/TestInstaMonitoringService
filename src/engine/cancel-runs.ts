@@ -179,7 +179,12 @@ export function createCancelRunsHandler(deps: SendDeps): JobHandler {
         }
         if (cancelled > 0) return reschedule(tx, lease, now);
         return (
-          await fail(tx, lease, { message: 'cancel_runs: pass made no progress' }, { now, post })
+          await fail(
+            tx,
+            lease,
+            { message: 'cancel_runs: pass made no progress' },
+            { now, post, hooks: deps.hooks },
+          )
         ).result;
       });
       if (result === 'lease_lost') throw new LeaseLost();

@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import pino from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -63,7 +65,13 @@ async function seed(
 }
 
 async function poll() {
-  return claim(tdb.db, { now: clock.now(), limit: 5, leaseMs: LEASE_MS, log });
+  return claim(tdb.db, {
+    hooks: testDeadHooks,
+    now: clock.now(),
+    limit: 5,
+    leaseMs: LEASE_MS,
+    log,
+  });
 }
 
 async function state(id: string) {
@@ -106,7 +114,7 @@ describe('reserved and activated job attempts', () => {
       const lease = { id, leaseToken: job.leaseToken };
       if (transition === 'release')
         await withTx(tdb.db, (tx) =>
-          release(tx, lease, { now: clock.now(), post: new PostCommit() }),
+          release(tx, lease, { hooks: testDeadHooks, now: clock.now(), post: new PostCommit() }),
         );
       else await withTx(tdb.db, (tx) => reschedule(tx, lease, clock.now()));
       expect(await state(id)).toEqual({ attempts: 2, attempt_started: false, status: 'queued' });

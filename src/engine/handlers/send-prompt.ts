@@ -65,7 +65,7 @@ export function createPromptHandler(deps: SendDeps, retry: boolean): JobHandler 
       const post = new PostCommit();
       try {
         const result = await withTx(deps.db, (tx) =>
-          release(tx, lease, { now: deps.clock.now(), post }),
+          release(tx, lease, { now: deps.clock.now(), post, hooks: deps.hooks }),
         );
         if (result.result !== 'ok') {
           post.discard();

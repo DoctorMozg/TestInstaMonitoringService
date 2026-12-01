@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import pino from 'pino';
 import { sql } from 'kysely';
@@ -50,7 +52,7 @@ let registered: readonly string[];
 
 beforeAll(async () => {
   db = await startTestDatabase();
-  registered = registerEngineOnDead({ log, config, clock });
+  registered = registerEngineOnDead(testDeadHooks, { log, config, clock });
 });
 afterAll(async () => {
   await (db as TestDatabase | undefined)?.stop();
@@ -114,12 +116,23 @@ async function deadJob(key: string): Promise<void> {
     .where('dedupe_key', '=', key)
     .execute();
   const current = clock.now();
-  const [job] = await claim(db.db, { now: current, limit: 1, leaseMs: 60000, log });
+  const [job] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: current,
+    limit: 1,
+    leaseMs: 60000,
+    log,
+  });
   if (job === undefined) throw new Error('expected claimed job');
   const activation = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
   if (activation.status !== 'activated') throw new Error('expected activated job');
   await withTx(db.db, (tx) =>
-    fail(tx, job, { message: 'bad payload' }, { now: current, post: new PostCommit() }),
+    fail(
+      tx,
+      job,
+      { message: 'bad payload' },
+      { hooks: testDeadHooks, now: current, post: new PostCommit() },
+    ),
   );
 }
 
@@ -245,13 +258,26 @@ describe('ADR-0005 dead send outcomes', () => {
         kind === 'prompt' ? [{ status: 'open', prompt_sent_at: null, timeout_at: null }] : [],
       );
       clock.advance(60000);
-      const [cancel] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+      const [cancel] = await claim(db.db, {
+        hooks: testDeadHooks,
+        now: clock.now(),
+        limit: 1,
+        leaseMs: 60000,
+        log,
+      });
       if (cancel === undefined || cancel.kind !== 'cancel_runs')
         throw new Error('expected cancellation job');
       const activated = await withTx(db.db, (tx) => activate(tx, cancel, clock, signal));
       if (activated.status !== 'activated') throw new Error('expected cancellation activation');
       const gateway = createFakePlatform({ clock }).gateway;
-      await createCancelRunsHandler({ db: db.db, clock, log, config, gateway })({
+      await createCancelRunsHandler({
+        hooks: testDeadHooks,
+        db: db.db,
+        clock,
+        log,
+        config,
+        gateway,
+      })({
         job: { ...cancel, attempts: activated.attempts },
         body: cancel.body,
         clock,
@@ -814,7 +840,9 @@ describe('ADR-0001 transactional dead-letter recovery', () => {
       })
       .where('dedupe_key', '=', key)
       .execute();
-    expect(await claim(db.db, { now, limit: 1, leaseMs: 60000, log })).toEqual([]);
+    expect(
+      await claim(db.db, { hooks: testDeadHooks, now, limit: 1, leaseMs: 60000, log }),
+    ).toEqual([]);
     expect(
       await db.sql
         .selectFrom('jobs')
@@ -835,7 +863,7 @@ describe('ADR-0001 transactional dead-letter recovery', () => {
     const waitId = await openPrompt();
     const key = `prompt:${waitId}`;
     await db.sql.updateTable('jobs').set({ attempts: 4 }).where('dedupe_key', '=', key).execute();
-    const [job] = await claim(db.db, { now, limit: 1, leaseMs: 60000, log });
+    const [job] = await claim(db.db, { hooks: testDeadHooks, now, limit: 1, leaseMs: 60000, log });
     if (job === undefined) throw new Error('expected claimed job');
     const active = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
     if (active.status !== 'activated') throw new Error('expected activated job');
@@ -845,7 +873,12 @@ describe('ADR-0001 transactional dead-letter recovery', () => {
     try {
       await withTx(db.db, async (tx) => {
         await expect(
-          fail(tx, job, { message: 'failure' }, { now, post: new PostCommit() }),
+          fail(
+            tx,
+            job,
+            { message: 'failure' },
+            { hooks: testDeadHooks, now, post: new PostCommit() },
+          ),
         ).rejects.toBeInstanceOf(RestartTransaction);
       });
     } finally {
@@ -939,7 +972,7 @@ it('rolls back the audit outcome when dead-letter advancement fails', async () =
     }),
   );
   await db.sql.updateTable('jobs').set({ attempts: 4 }).where('dedupe_key', '=', key).execute();
-  const [job] = await claim(db.db, { now, limit: 1, leaseMs: 60000, log });
+  const [job] = await claim(db.db, { hooks: testDeadHooks, now, limit: 1, leaseMs: 60000, log });
   if (job === undefined) throw new Error('expected claimed job');
   const active = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
   if (active.status !== 'activated') throw new Error('expected activation');
@@ -947,7 +980,7 @@ it('rolls back the audit outcome when dead-letter advancement fails', async () =
   try {
     await withTx(db.db, async (tx) => {
       await expect(
-        fail(tx, job, { message: 'failed' }, { now, post: new PostCommit() }),
+        fail(tx, job, { message: 'failed' }, { hooks: testDeadHooks, now, post: new PostCommit() }),
       ).rejects.toThrow('advance failed');
     });
   } finally {

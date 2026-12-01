@@ -1503,3 +1503,14 @@ describe(`${ADR_0005_CONFIRMATION}: reset()`, () => {
     await expect(p).rejects.toMatchObject({ errorClass: 'ambiguous', phase: 'after_write' });
   });
 });
+
+describe('generated identifier prefixes', () => {
+  it('prefixes message, comment, and generated recipient identifiers', async () => {
+    const { fake, signal } = setup({ idPrefix: 'worker-' });
+    expect((await dm(fake, signal)).messageId).toBe('worker-fake-mid-1');
+    expect((await reply(fake, signal)).commentId).toBe('worker-fake-comment-1');
+    const result = await privateReply(fake, signal, false, UNSEEDED_COMMENT);
+    expect(result.messageId).toBe('worker-fake-mid-2');
+    expect(result.recipientId).toBe('worker-fake-igsid-1');
+  });
+});

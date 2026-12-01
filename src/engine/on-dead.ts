@@ -15,7 +15,7 @@ import {
 import { getWait, lockWait } from '#db/waits';
 import { registerOnDead } from '#jobs/dead';
 import { SEND_KINDS, stepKey, type JobKind } from '#jobs/kinds';
-import type { DeadJobInfo } from '#jobs/port';
+import type { DeadJobInfo, OnDeadHook } from '#jobs/port';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
 import { advanceStep } from './advance.ts';
@@ -208,7 +208,11 @@ async function settleStep(
   });
 }
 
-export function registerEngineOnDead(deps: Dependencies): readonly JobKind[] {
-  for (const kind of SEND_KINDS) registerOnDead(kind, (tx, job, now) => settle(tx, job, now, deps));
+export function registerEngineOnDead(
+  hooks: Map<JobKind, OnDeadHook>,
+  deps: Dependencies,
+): readonly JobKind[] {
+  for (const kind of SEND_KINDS)
+    registerOnDead(hooks, kind, (tx, job, now) => settle(tx, job, now, deps));
   return SEND_KINDS;
 }

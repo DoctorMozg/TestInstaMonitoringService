@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import pino from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -87,7 +89,7 @@ const recordingHook: OnDeadHook = async (tx, job, now) => {
 
 beforeAll(async () => {
   tdb = await startTestDatabase();
-  registerOnDead('subscription_check', recordingHook);
+  registerOnDead(testDeadHooks, 'subscription_check', recordingHook);
 });
 
 afterAll(async () => {
@@ -155,7 +157,13 @@ async function setAttempts(id: string, attempts: number): Promise<void> {
 }
 
 function claimBatch(limit: number): Promise<ClaimedJob[]> {
-  return claim(tdb.db, { now: clock.now(), limit, leaseMs: LEASE_MS, log: silentLog });
+  return claim(tdb.db, {
+    hooks: testDeadHooks,
+    now: clock.now(),
+    limit,
+    leaseMs: LEASE_MS,
+    log: silentLog,
+  });
 }
 
 async function activateReservation(job: ClaimedJob): Promise<ClaimedJob> {
@@ -193,13 +201,15 @@ function failNow(lease: JobLease, message: string, runAt?: Date) {
       tx,
       lease,
       { message },
-      runAt === undefined ? { now: clock.now(), post } : { now: clock.now(), runAt, post },
+      runAt === undefined
+        ? { now: clock.now(), post, hooks: testDeadHooks }
+        : { now: clock.now(), runAt, post, hooks: testDeadHooks },
     );
 }
 
 function releaseNow(lease: JobLease) {
   return (tx: Tx, post: PostCommit): Promise<DeadOutcome> =>
-    release(tx, lease, { now: clock.now(), post });
+    release(tx, lease, { hooks: testDeadHooks, now: clock.now(), post });
 }
 
 // Claims a job twice across an expired lease, so the first token is stale and the second current.
@@ -840,17 +850,23 @@ describe(`${ADR_0001_TIME}`, () => {
     { op: 'complete with an invalid now', run: (tx, l) => complete(tx, l, INVALID_DATE) },
     {
       op: 'fail with an invalid now',
-      run: (tx, l, post) => fail(tx, l, { message: 'Error: x' }, { now: INVALID_DATE, post }),
+      run: (tx, l, post) =>
+        fail(tx, l, { message: 'Error: x' }, { hooks: testDeadHooks, now: INVALID_DATE, post }),
     },
     {
       op: 'fail with an invalid runAt',
       run: (tx, l, post) =>
-        fail(tx, l, { message: 'Error: x' }, { now: clock.now(), runAt: INVALID_DATE, post }),
+        fail(
+          tx,
+          l,
+          { message: 'Error: x' },
+          { hooks: testDeadHooks, now: clock.now(), runAt: INVALID_DATE, post },
+        ),
     },
     { op: 'reschedule with an invalid runAt', run: (tx, l) => reschedule(tx, l, INVALID_DATE) },
     {
       op: 'release with an invalid now',
-      run: (tx, l, post) => release(tx, l, { now: INVALID_DATE, post }),
+      run: (tx, l, post) => release(tx, l, { hooks: testDeadHooks, now: INVALID_DATE, post }),
     },
   ];
 

@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -158,6 +160,7 @@ beforeEach(async () => {
   capture = captureLog();
   commentTexts = new Set([COMMENT_TEXT, ECHO_TEXT]);
   deps = {
+    hooks: testDeadHooks,
     db: tdb.db,
     clock,
     log: capture.logger,

@@ -1,3 +1,5 @@
+import { createOnDeadRegistry } from '#jobs/dead';
+const testDeadHooks = createOnDeadRegistry();
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import pino from 'pino';
@@ -125,14 +127,20 @@ beforeEach(async () => {
       now: NOW,
     });
   });
-  const [claimed] = await claim(db.db, { now: NOW, limit: 1, leaseMs: 60000, log });
+  const [claimed] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: NOW,
+    limit: 1,
+    leaseMs: 60000,
+    log,
+  });
   if (claimed === undefined) throw new Error('job missing');
   const activated = await withTx(db.db, (tx) => activate(tx, claimed, clock, signal));
   if (activated.status !== 'activated') throw new Error('activation failed');
   job = { ...claimed, attempts: activated.attempts };
 });
 function deps(): SendDeps {
-  return { db: db.db, clock, log, gateway: fake.gateway, config };
+  return { hooks: testDeadHooks, db: db.db, clock, log, gateway: fake.gateway, config };
 }
 function request(): SendRequest {
   return {
@@ -195,7 +203,13 @@ async function seedAttempt(
 
 async function reclaim(advanceMs: number): Promise<ClaimedJob> {
   clock.advance(advanceMs);
-  const [claimed] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+  const [claimed] = await claim(db.db, {
+    hooks: testDeadHooks,
+    now: clock.now(),
+    limit: 1,
+    leaseMs: 60000,
+    log,
+  });
   if (claimed === undefined) throw new Error('reclaimed job missing');
   const activated = await withTx(db.db, (tx) => activate(tx, claimed, clock, signal));
   if (activated.status !== 'activated') throw new Error('activation failed');

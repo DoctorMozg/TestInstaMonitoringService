@@ -16,12 +16,12 @@ import { metrics } from '#shared/metrics';
 import { JOB_KINDS, KIND_SPECS, type JobKind } from './kinds.ts';
 import type { ClaimedJob, DeadJobInfo, FencedResult, JobEnvelope, JobLease } from './port.ts';
 import { enqueue } from './enqueue.ts';
-import { listDead, registerOnDead } from './dead.ts';
+import { createOnDeadRegistry, listDead, registerOnDead } from './dead.ts';
 import { complete } from './results.ts';
 import { createRunner, type JobContext, type JobHandler, type RunnerDeps } from './runner.ts';
 
-// The onDead registry is process-global with no reset: execute_step is registered once in
-// beforeAll, and send_retry_prompt is never registered so its dead mark always rejects.
+// The registry contains execute_step; send_retry_prompt remains unregistered.
+const testDeadHooks = createOnDeadRegistry();
 
 const ADR_0001_FENCING =
   'ADR-0001: "Fencing: a worker blocked past its lease cannot commit; only the reclaiming worker\'s result is recorded, the stale transaction rolls back and logs 0 rows. A heartbeat returning 0 rows aborts the job before any platform call."';
@@ -152,7 +152,7 @@ function capture(options: LoggerOptions = {}): Capture {
 
 beforeAll(async () => {
   tdb = await startTestDatabase();
-  registerOnDead('execute_step', async (tx, job) => {
+  registerOnDead(testDeadHooks, 'execute_step', async (tx, job) => {
     const row = await sqlOf(tx)
       .selectFrom('jobs')
       .select('status')
@@ -210,6 +210,7 @@ function runnerWith(
     clock,
     log: logs.logger,
     handlers,
+    hooks: testDeadHooks,
     concurrency: 4,
     leaseMs: LEASE_MS,
     heartbeatMs: HEARTBEAT_MS,
@@ -1967,6 +1968,42 @@ describe(`${ADR_0001_FAIL}`, () => {
 });
 
 describe(`${ADR_0001_DEAD_LINE}`, () => {
+  it('uses each runner’s own hooks for failure and exhausted reclaim on the same database', async () => {
+    const seen: string[] = [];
+    const firstHooks = createOnDeadRegistry();
+    const secondHooks = createOnDeadRegistry();
+    registerOnDead(firstHooks, 'process_inbox', async () => {
+      seen.push('first');
+    });
+    registerOnDead(secondHooks, 'process_inbox', async () => {
+      seen.push('second');
+    });
+    const first = runnerWith(
+      only('process_inbox', () => Promise.reject(new Error('boom'))),
+      { hooks: firstHooks },
+    );
+    const second = runnerWith({}, { hooks: secondHooks });
+
+    const failed = await enqueueJob('process_inbox');
+    await setAttempts(failed, KIND_SPECS.process_inbox.maxAttempts - 1);
+    expect(await first.runOnce()).toBe(1);
+    const reclaimed = await enqueueJob('process_inbox');
+    await tdb.sql
+      .updateTable('jobs')
+      .set({
+        status: 'running',
+        attempts: KIND_SPECS.process_inbox.maxAttempts,
+        lease_token: randomUUID(),
+        lease_until: at(T0, -1),
+      })
+      .where('id', '=', reclaimed)
+      .execute();
+    expect(await second.runOnce()).toBe(0);
+    expect(seen).toEqual(['first', 'second']);
+    expect((await jobRow(failed)).status).toBe('dead');
+    expect((await jobRow(reclaimed)).status).toBe('dead');
+  });
+
   const DEAD_CASES: Array<{
     what: string;
     kind: JobKind;
