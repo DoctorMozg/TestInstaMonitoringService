@@ -19,7 +19,7 @@ human_signoff: drmozg@2026-11-28T13:04:03Z
 <!-- mz-gov:agdr end -->
 
 ## Links
-- Part of: docs/design/0001-backend-architecture.md
+- Part of: [Backend architecture](../design/0001-backend-architecture.md)
 - Depends on: ADR-0001 (jobs, `cancel_runs`, `execute_step` key), ADR-0002 (waits, `cancelled` state, identity rebind), ADR-0004
   (management API), ADR-0005 (send channels and policies), ADR-0006 (Zod 4, `erasableSyntaxOnly`)
 
@@ -220,12 +220,8 @@ Both keys are computed by the trigger registry and stored on `runs`:
   - It works one user key per transaction: take that user's lock, cancel that key's `open` and `queued` waits of runs on this version
     and those runs, then promote the next live wait of that user. It never holds two user locks, so it cannot deadlock with the identity rebind's sorted
     pair (ADR-0002).
-  - It is cursorless. Each pass re-queries up to 100 live runs of the version created before the request's `requested_at`, a high-water
-    mark in the job payload, so runs started after a re-enable are untouched. It cancels them and, if more remain, continues with
-    `reschedule(trx, token, now)` on the same row and key, so no second enqueue collides with `cancel:<version>:<request>` under
-    ADR-0001's unique dedupe key and each pass fits one lease. A pass that cancels nothing while live runs remain calls `fail`, so
-    the job can reach `dead`.
-  - Jobs of cancelled runs are no-ops; promotion skips waits of cancelled runs. A send already in flight cannot be recalled.
+  - It is cursorless. A durable cancellation intent captures `cutoff_seq`, the greatest existing run `creation_seq` for that version (or zero), under the automation row lock. Run creation takes the shared lock before sequence allocation; intent creation takes the exclusive lock. `requested_at` is metadata, not the ordering fence. Each pass selects up to 100 active covered runs with `creation_seq <= cutoff_seq`, so runs started after re-enable are untouched even when timestamps tie. If more remain, it continues with `reschedule(trx, token, now)` on the same row and key; a pass that cancels nothing while covered live runs remain calls `fail` so the job can reach `dead` (ADR-0008 row 7).
+  - Intent and job are enqueued atomically. The intent remains through queued, running and dead job states until successful settlement. Promotion and send preparation serialized after a covering intent are blocked. A send prepared before the intent commits can still reach the platform afterward; a database fence cannot recall it. Jobs of cancelled runs are no-ops and promotion skips their waits.
   - Cancelled runs keep their `once_key`: cancelling is final for those users on that post, and the disable dialog says so.
     There is no release action in v1. Releasing the key would silently re-ask those users after a re-enable, so re-asking should be a
     deliberate act; an operator can release keys with one `UPDATE`, which is recorded.
@@ -369,3 +365,5 @@ direction of more generality (upcast to `schemaVersion: 2`).
 - **Human sign-off**: drmozg@2026-11-28T13:04:03Z
 - **Amendment** (sixth: disabled-only comments record no_match, migration wording aligned with ADR-0008, redaction/metrics/enqueue/per-account-pause text alignments): signed drmozg@2026-11-28T18:45:41Z
 - **Amendment** (seventh: this service is Meta's webhook receiver, account-less dead jobs by operator script permanently, offboarded send_state with POST /account/offboard): signed drmozg@2026-11-28T19:31:53Z
+
+- **Amendment** (durable cancellation intent and sequence fence): user approval 2026-12-01; written 2026-12-01T19:57:23Z by Codex (`gpt-6.1-terra`); trigger: user-approved governance proposal.

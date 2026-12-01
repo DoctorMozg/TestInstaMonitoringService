@@ -65,7 +65,8 @@ checks running. A seventh signed amendment touches ADR-0001, ADR-0003, ADR-0004,
 ADR-0008: this service is Meta's registered webhook receiver; a dead job with no account is retried
 by an operator script, permanently; and `accounts.send_state` gains `offboarded`, set by `POST
 /account/offboard`, which cancels the account's runs and stops its checks. This document reads the
-ADRs with all seven amendments in force.
+ADRs with all seven earlier amendments and the user-approved 2026-12-01 reservation/activation and
+cancellation-sequence amendments in force (ADR-0001, ADR-0003, ADR-0005, ADR-0008).
 
 This document's target path is docs/design/0001-backend-architecture.md; each ADR links back to it.
 
@@ -106,17 +107,16 @@ What is given:
 
 ## Decision index
 
-| ADR | Title | Decision in one sentence | Status |
-|---|---|---|---|
-| ADR-0001 | Execution substrate | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | proposed |
-| ADR-0002 | Wait correlation | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | proposed |
-| ADR-0003 | Automation model | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | proposed |
-| ADR-0004 | Process topology | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | proposed |
-| ADR-0005 | Send reliability | Every send writes an attempt row before the call, ambiguous outcomes are resolved per send type (reply read, echo match, or resend), errors map to eight classes, and two per-account token buckets pace sends. | proposed |
-| ADR-0006 | Stack and toolchain | Node 24.22.3+ type stripping, TS 7 `tsc --noEmit`, Oxlint with tsgolint, Kysely with `.sql` migrations, Fastify 5, Zod 4, Vitest with Testcontainers, Pino and pnpm, with all business time from an injected Clock. | proposed |
-| ADR-0007 | Minor decisions | App-generated uuid keys, `text` + `CHECK` enumerations, `timestamptz`, `jsonb` for definitions and payloads, 90-day redaction of collected values, redacted logs, HMAC signature checks, Zod config, health endpoints, step defaults, plain templates, the email validator and gateway-token management auth. | proposed |
-| ADR-0008 | Data model and operations | Runs get four statuses with paired end reasons, trigger columns and an end time; accounts, contacts, `inbox_events`, automations and attempts get their keys, columns, `CHECK` lists and indexes; and the operational edges are fixed: `clock/` in the import matrix, `prom-client` pull metrics, non-send retry budgets, no token storage, a leaderless maintenance ticker, the `/v1` management routes, a raw-path step-type read in `onDead`, one ingest statement per webhook request that stores undecodable items instead of failing, the maintenance handlers' module and the `jobs/` operations it calls, `jobs.finished_at`, a per-account subscription-health gauge for active accounts, age gauges exported as timestamps, alerted counters created at 0 at startup, and sampler-alive alerts. | proposed |
-
+| ADR | Decision | Status | Covers | Body hash |
+|---|---|---|---|---|
+| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | 163e8e21bcd4 |
+| [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | 22a6db0a2018 |
+| [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | a6bedf3aa7e0 |
+| [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | d81832d757b3 |
+| [ADR-0005](../decisions/0005-send-reliability.md) | Send reliability | proposed | Every send writes an attempt row before the call, ambiguous outcomes are resolved per send type (reply read, echo match, or resend), errors map to eight classes, and two per-account token buckets pace sends. | 21563c591af1 |
+| [ADR-0006](../decisions/0006-stack-toolchain.md) | Stack and toolchain | proposed | Node 24.22.3+ type stripping, TS 7 `tsc --noEmit`, Oxlint with tsgolint, Kysely with `.sql` migrations, Fastify 5, Zod 4, Vitest with Testcontainers, Pino and pnpm, with all business time from an injected Clock. | 35029bc99237 |
+| [ADR-0007](../decisions/0007-minor-decisions.md) | Minor decisions | proposed | App-generated uuid keys, `text` + `CHECK` enumerations, `timestamptz`, `jsonb` for definitions and payloads, 90-day redaction of collected values, redacted logs, HMAC signature checks, Zod config, health endpoints, step defaults, plain templates, the email validator and gateway-token management auth. | d1bbbd3cf1e9 |
+| [ADR-0008](../decisions/0008-data-model-and-operations.md) | Data model and operations | proposed | Runs get four statuses with paired end reasons, trigger columns and an end time; accounts, contacts, `inbox_events`, automations and attempts get their keys, columns, `CHECK` lists and indexes; and the operational edges are fixed: `clock/` in the import matrix, `prom-client` pull metrics, non-send retry budgets, no token storage, a leaderless maintenance ticker, the `/v1` management routes, a raw-path step-type read in `onDead`, one ingest statement per webhook request that stores undecodable items instead of failing, the maintenance handlers' module and the `jobs/` operations it calls, `jobs.finished_at`, a per-account subscription-health gauge for active accounts, age gauges exported as timestamps, alerted counters created at 0 at startup, and sampler-alive alerts. | b7438ea3e430 |
 ## Context and scope
 
 Customers of a social-media product want automations that start when someone comments on one of
@@ -367,14 +367,15 @@ Columns without a citation are ADR-0008 row 5's.
 | `ended_at` | `timestamptz NULL`; Clock-written in the CAS that sets a terminal status | ADR-0008 row 3 |
 | `context` | `jsonb`; collected values (`saveAs`), redacted 90 days after `ended_at` | ADR-0007 rows 4-5, ADR-0008 row 3 |
 | `context_redacted_at` | `timestamptz NULL`; set by `retention_sweep` when it redacts `context` | ADR-0008 row 3 |
-| `created_at` | Clock-written; `cancel_runs` selects runs created before its `requested_at` | ADR-0003, ADR-0006 |
+| `created_at` | Clock-written creation time; not a cancellation ordering fence | ADR-0003, ADR-0006 |
+| `creation_seq` | `bigint GENERATED ALWAYS AS IDENTITY`, unique; compared with the durable cancellation intent cutoff | ADR-0003, ADR-0008 row 7 |
 
 - The trigger columns (`platform` to `post_id`) are written once by `routing/` at insert and never
   updated. They are NOT NULL because every v1 trigger is a comment; a non-comment trigger relaxes
   them with an expand migration (ADR-0008 row 2).
 - `CHECK`s: one table `CHECK` pairs each status with its allowed end reasons; another keeps
   `ended_at IS NULL` exactly when `status = 'active'` (ADR-0008 rows 1, 3).
-- Indexes: `(automation_version_id, created_at) WHERE status = 'active'` for the `cancel_runs` scan;
+- Indexes: `(automation_version_id, creation_seq) WHERE status = 'active'` for the `cancel_runs` scan;
   `(account_id, created_at, id)` for the runs view's keyset pages (ADR-0008 row 7); `(ended_at) WHERE
   context_redacted_at IS NULL AND ended_at IS NOT NULL` for the redaction pass (ADR-0008 row 3).
 
@@ -382,6 +383,13 @@ Every transition is `UPDATE runs SET cursor = ..., cursor_seq = cursor_seq + 1, 
 WHERE id = $1 AND version = $2`; 0 rows means another worker moved the run (ADR-0001). A terminal
 transition sets `status`, `end_reason` and `ended_at` in that same CAS (ADR-0008 rows 1, 3). Runs are
 not purged (ADR-0001).
+
+A `cancellation_intents` row keyed by `(automation_version_id, request_id)` stores `requested_at`
+as metadata and `cutoff_seq` as the greatest existing run sequence for that version, or zero.
+Intent creation takes the automation's exclusive lock; run creation takes its shared lock before
+sequence allocation. The intent and its `cancel_runs` job are committed together. The intent remains
+through queued, running and dead job states until successful settlement, so a dead cancellation job
+continues to protect covered runs until operator recovery (ADR-0003, ADR-0008 row 7).
 
 ### `step_executions` (ADR-0001 table, ADR-0005 send columns, ADR-0008 row 14)
 
@@ -463,7 +471,8 @@ NOTHING`. It is a cache the next rebind relearns (ADR-0002). Alias resolution us
 | `account_id` | null; a CHECK on `kind` makes it NOT NULL for send kinds; every producer sets it when a job belongs to one account, `subscription_check` included (ADR-0008 row 13); `listDead(account)` leaves `subscription_check` out of the customer list, because it is internal maintenance watched by its own alert (ADR-0001, ADR-0008 rows 13, 20) |
 | `priority` | from the kind map |
 | `run_at` | claimable from this time; timeouts are future-dated jobs |
-| `attempts`, `max_attempts` | `attempts` is incremented at claim and is the only retry counter; `max_attempts` is written at enqueue from the kind map (ADR-0005 for send kinds, ADR-0008 row 10 for the rest) |
+| `attempts`, `max_attempts` | `attempts` counts committed activations and is the retry counter; `max_attempts` is written at enqueue from the kind map (ADR-0005 for send kinds, ADR-0008 row 10 for the rest) |
+| `attempt_started` | non-null boolean, default false; marks whether the current reservation has been activated and charged (ADR-0001) |
 | `status` | CHECK `queued`, `running`, `done`, `dead` |
 | `lease_token`, `lease_until` | uuid fencing token and lease expiry, both null when not running |
 | `dedupe_key` | text null UNIQUE |
@@ -547,18 +556,30 @@ Queue mechanics (ADR-0001):
 - `claim` selects `queued` jobs with `run_at <= $now` plus `running` jobs whose lease expired,
   `FOR UPDATE OF jobs SKIP LOCKED`, `ORDER BY priority, run_at`, skipping send kinds of paused
   accounts or while the `'*'` row is paused, and skipping `subscription_check` while the `'*'` row
-  is paused (ADR-0008 row 20); it sets a fresh `lease_token`, `lease_until = now +
-  60 s` and increments `attempts`.
-- `complete`, `fail` and `reschedule` take the caller's transaction and are fenced by
-  `lease_token`; the result transaction calls `complete` first. `fail` keeps the attempt and backs
-  off (or uses an explicit `runAt`); `reschedule` gives the attempt back.
+  is paused (ADR-0008 row 20). It sets a fresh `lease_token`, `lease_until = now + 60 s` and
+  `attempt_started = false` without charging an attempt, then validates the stored payload before
+  dispatch or dead-marking. Malformed payloads take precedence over an exhausted attempt budget;
+  an already exhausted job is marked dead.
+- Before dispatch, `activate` locks the reservation and checks its id, token, running status,
+  unstarted marker and lease against the Clock sampled after the lock, and the worker `AbortSignal`
+  (not a run cancellation-intent lookup). It sets the marker and increments `attempts` atomically
+  once; the worker invokes the handler only after commit and a drain and deadline recheck. An
+  unstarted expired reservation is reclaimable without charge.
+  Activation counts a committed charge, not proof of handler execution: a crash, unknown commit,
+  drain or deadline after commit can still consume an attempt before invocation (ADR-0001).
+- `complete`, `fail`, `release` and `reschedule` are fenced by `lease_token`; the result transaction
+  calls `complete` first. `fail` keeps an activated attempt and backs off (or uses an explicit
+  `runAt`); `release` and `reschedule` refund only an activated attempt and clear the marker.
 - Backoff for kinds that do not send is `min(15 min, 5 s * 2^(attempts - 1))` with full jitter, which
   spreads 10 attempts over about 36 minutes at most; releases and throttles use `reschedule`, so these
   budgets count only real failures (ADR-0008 row 10). Send-kind backoff is ADR-0005's.
-- Heartbeat every 20 s while a job runs, for at most 5 min wall time; adapter HTTP timeout 10 s.
+- Heartbeat every 20 s while an activated job runs, for at most 5 min wall time; it locks the row,
+  samples time after locking, and renews only an activated, unexpired lease when its worker signal
+  has not been aborted. Adapter HTTP timeout is 10 s (ADR-0001).
 - Poll immediately while work is found; back off from 250 ms to 2 s when idle.
-- A send kind registers `onDead`, which runs in the transaction that marks the job `dead` and
-  settles the step from its latest attempt, found by `send_key` = the job's `dedupe_key` (ADR-0001,
+- A send kind registers `onDead`, which runs in the transaction that marks the job `dead`; its
+  post-commit callbacks run only after the outer transaction commits. It settles the step from its
+  latest attempt, found by `send_key` = the job's `dedupe_key` (ADR-0001,
   ADR-0008 row 14). A latest attempt `unknown` records the step `unknown`, treated as delivered with
   ADR-0005's alert: a DM step advances the run, and a prompt sets `prompt_sent_at` and starts its
   timeout. No attempt or a known failure ends the wait, if any, and the run `failed` with `send_failed`
@@ -578,9 +599,11 @@ Queue mechanics (ADR-0001):
 - Payloads carry `payload_v` and are Zod-validated at claim; a handler accepts the current and the
   previous version, and a breaking change, a dedupe-key format change included, is a new `kind`
   (ADR-0001).
-- `cancel_runs` is cursorless: each pass cancels up to 100 live runs of the version created before
-  its `requested_at` and continues through `reschedule` on the same row and key; a pass that cancels
-  nothing while live runs remain calls `fail` instead (ADR-0001, ADR-0003).
+- `cancel_runs` is cursorless: each pass selects up to 100 active runs of the version whose
+  `creation_seq <= cutoff_seq` and continues through `reschedule` on the same row and key; a pass
+  that cancels nothing while covered runs remain calls `fail`. The durable intent blocks covered
+  promotion and send preparation serialized after it commits. A send prepared before that commit
+  may still reach the platform afterward and cannot be recalled (ADR-0001, ADR-0003, ADR-0008 row 7).
 
 Maintenance scheduling (ADR-0008 row 12): there is no leader. Each worker runs a ticker every 60 s
 in `worker/maintenance/`. When the Clock enters a new UTC day it enqueues `retention_sweep`
@@ -626,9 +649,11 @@ listed as a result transaction starts with the fenced `complete`/`fail`/`resched
    (ADR-0008 row 16). The api answers 200 (ADR-0001, ADR-0004). A
    redelivery hits `UNIQUE (platform, external_id)` and enqueues nothing (ADR-0003, ADR-0001).
 2. **Routing.** A worker claims `process_inbox` (priority 0). **T2**: the router drops events with
-   `self_ig_scoped_id` and stores `is_echo` events in `outbound_echoes` only (ADR-0005); for a
-   comment of a `paused_abuse`, `reauth_required` or `offboarded` account it records `account_inactive`
-   (ADR-0005). Otherwise it strict-parses every enabled automation of the account (a parse failure
+   `self_ig_scoped_id` and stores valid decoded `is_echo` events with a text field in
+   `outbound_echoes` only; an empty text string is stored, an absent text field is skipped, and a
+   malformed decoded payload throws (ADR-0005). For a comment of a `paused_abuse`,
+   `reauth_required` or `offboarded` account it records `account_inactive` (ADR-0005). Otherwise
+   it strict-parses every enabled automation of the account (a parse failure
    reschedules the whole job by 5 min with an alert), normalizes comment and keywords (NFKC,
    lower-case) and matches whole words with Unicode-aware lookarounds, falling back to substring
    match for a keyword with a character from a script written without spaces (Han, Hiragana,
@@ -919,8 +944,8 @@ Each line is "situation -> mechanism".
 - Two workers claim one job -> `SKIP LOCKED` plus lease; an expired lease is reclaimed (ADR-0001).
 - A worker stalls past its lease -> fenced writes affect 0 rows and roll back; a heartbeat that
   returns 0 rows aborts the job before any platform call; a handler past 5 min is aborted (ADR-0001).
-- Poison job or crash loop -> `attempts` increments at claim, so the job reaches `dead`; a send
-  kind's `onDead` settles the step from its latest attempt: `unknown` is treated as delivered and the
+- Poison job or crash loop -> committed activations increment `attempts`, so an exhausted job reaches
+  `dead`; a send kind's `onDead` settles the step from its latest attempt: `unknown` is treated as delivered and the
   run continues, no attempt or a known failure ends the wait and run `send_failed`, and a
   `reply_comment` step always ends `unknown` while the run continues (ADR-0001, ADR-0005, ADR-0008
   row 1).
@@ -1077,16 +1102,27 @@ the stricter direction; a failed guard writes a `failed` attempt row and makes n
 
 **Deploy order** (ADR-0004, ADR-0001, ADR-0003, ADR-0006)
 
-1. `pnpm db:migrate` (`src/app/migrate.ts`) as a one-shot pre-deploy step. It first runs
-   ADR-0001's payload-version query, the read-only `jobs/liveJobsOfVersion(kind, payloadV)`, and
-   fails the deploy if a reader being removed still has
-   `queued` or `running` jobs; migrations are expand-only, and contract migrations ship one release
-   later.
-2. Roll out `worker`, so a new step type or field is executable before it is publishable.
-3. Roll out `api`.
+1. For the reservation/activation and cancellation-sequence cutover, stop and drain all old
+   workers, run creators and cancellation producers and prevent their restart. Before running
+   `migrateToLatest` on a pre-0004 database, resolve every queued, running and dead legacy
+   `cancel_runs` job. Migrations run in one transaction: if 0005 rejects pending intents, 0004 and
+   its new intent table also roll back. If 0004 is already applied, resolve its jobs and intents
+   before 0005. Rehearse the run-sequence backfill and index creation because they can lock or
+   rewrite `runs` (ADR-0001, ADR-0008 row 7).
+2. Run `pnpm db:migrate` (`src/app/migrate.ts`). Migration 0002 backfills legacy running rows as
+   started; 0004 validates legacy cancellation payloads and backfills their intents, while 0005
+   requires the intent table empty before assigning sequences. The pre-deploy reader check uses
+   `jobs/liveJobsOfVersion(kind, payloadV)` to reject removal while queued or running jobs remain.
+3. Start only new-protocol workers after migration commits, verify health and queue progress, then
+   deploy the api. Old and new claim protocols and old cancellation producers must not overlap
+   after backfill. For ordinary future schema changes, retain expand-then-contract ordering and ship
+   contract migrations one release later (ADR-0001, ADR-0003, ADR-0008 row 7).
 
-Surge is one replica per role, readiness probe period 5 s with failure threshold 1, termination grace
-30 s (ADR-0004). Rollback is the reverse order, api first, then worker, and a worker rollback should
+Outside the coordinated cutover, surge is one replica per role, readiness probe period 5 s with failure
+threshold 1, termination grace 30 s (ADR-0004). For rollback across this protocol cutover, first stop
+and drain all new workers and assess outstanding leases and migration state; do not overlap old and
+new claimers or restart old cancellation producers against the new barrier (ADR-0001, ADR-0008 row 7).
+For ordinary compatible releases, rollback is api first, then worker, and a worker rollback should
 stay under 24 h (ADR-0003): past 24 h the affected runs' jobs go `dead`, and `onDead` settles each
 step from its latest attempt. With no attempt or a known failure it ends the run permanently
 (`send_failed`); a latest attempt `unknown` is treated as delivered and the run continues; a
@@ -1103,8 +1139,9 @@ ADR-0008 row 9).
 
 - api: on SIGTERM flip `/readyz` to 503, wait one probe period (5 s), then `fastify.close()`, which
   refuses new requests and waits for in-flight ones.
-- worker: stop claiming, wait up to 25 s for running jobs, exit; unfinished jobs are reclaimed when
-  their lease expires and take the ambiguous-send path if they were mid-send.
+- worker: stop dispatching and wait up to 25 s. A claim returning after drain starts remains
+  unactivated and expires without charge; pending claims count against capacity. Unfinished activated
+  jobs are reclaimed when their leases expire and take the ambiguous-send path if mid-send (ADR-0001).
 
 **Retention** (`retention_sweep`, enqueued daily by the maintenance ticker, batches of 1000 rows per
 statement, at most 4 minutes of work per pass before it continues through `reschedule`) (ADR-0001,
@@ -1478,3 +1515,4 @@ state and `POST /account/offboard`, ADR-0005, ADR-0003, ADR-0008 rows 13, 20).
 - **Amendment** (seventh: this service is Meta's webhook receiver, account-less dead jobs by operator script permanently, offboarded send_state with POST /account/offboard): signed drmozg@2026-11-28T19:31:53Z
 - **Premise verified** (U33: nothing else in the product consumes the comment and messaging webhooks; product owner answer): signed drmozg@2026-11-28T20:22:13Z
 - **Premises verified** (U24, U25, U26, U29, U32 verified; U36 partly verified at N = 10,000 active accounts; product owner answers): signed drmozg@2026-11-28T21:09:24Z
+- **Amendment** (reservation/activation, cancellation sequence fence and coordinated rollout): approved by the user on 2026-12-01; synchronization written by Codex (`gpt-6.1-terra`), 2026-12-01T20:04:45Z; trigger: user-approved governance proposal.

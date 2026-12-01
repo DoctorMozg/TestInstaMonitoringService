@@ -20,7 +20,7 @@ human_signoff: drmozg@2026-11-28T13:46:00Z
 
 ## Links
 
-Part of: docs/design/0001-backend-architecture.md
+Part of: [Backend architecture](../design/0001-backend-architecture.md)
 
 Depends on: ADR-0001 (exec substrate), ADR-0002 (wait correlation), ADR-0003 (automation model),
 ADR-0004 (process topology), ADR-0005 (send reliability), ADR-0007 (minor decisions)

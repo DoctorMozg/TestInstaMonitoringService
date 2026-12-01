@@ -12,7 +12,7 @@ human_signoff: drmozg@2026-11-28T13:50:01Z
 
 ## Links
 
-- Part of: docs/design/0001-backend-architecture.md
+- Part of: [Backend architecture](../design/0001-backend-architecture.md)
 - Depends on: ADR-0001 (jobs, retention), ADR-0003 (step definitions), ADR-0004 (api and worker
   roles), ADR-0006 (Pino, Zod, Clock)
 

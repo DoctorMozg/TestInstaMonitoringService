@@ -20,7 +20,7 @@ human_signoff: drmozg@2026-11-28T13:06:55Z
 
 ## Links
 
-Part of: docs/design/0001-backend-architecture.md
+Part of: [Backend architecture](../design/0001-backend-architecture.md)
 Depends on: ADR-0001 (execution substrate), ADR-0002 (waits), ADR-0003 (automation model), ADR-0005 (send reliability),
 ADR-0006 (stack and toolchain), ADR-0007 (health endpoints, retention)
 

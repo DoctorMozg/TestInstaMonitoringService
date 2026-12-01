@@ -20,7 +20,7 @@ human_signoff: drmozg@2026-11-28T13:38:25Z
 
 ## Links
 
-Part of: docs/design/0001-backend-architecture.md
+Part of: [Backend architecture](../design/0001-backend-architecture.md)
 
 Depends on: ADR-0001 (execution substrate), ADR-0002 (wait correlation), ADR-0003 (automation model),
 ADR-0004 (process topology), ADR-0006 (stack and toolchain)
@@ -195,9 +195,9 @@ sandbox task.
 
 ### Echoes
 
-The router stores `is_echo` events only in `outbound_echoes(mid UNIQUE, account_id, recipient_igsid,
-text_hash, sent_at, claimed_by_step_execution_id UNIQUE null)`, indexed on `(account_id, recipient_igsid,
-sent_at)`. They never create `unmatched` rows, never route to waits and never update
+For valid decoded `is_echo` events with a `text` field, the router stores an `outbound_echoes(mid UNIQUE, account_id, recipient_igsid,
+text_hash, sent_at, claimed_by_step_execution_id UNIQUE null)` row indexed on `(account_id, recipient_igsid,
+sent_at)`. An empty string is text and is stored; an absent `text` field is skipped because attachments and stickers cannot match a text send. A malformed decoded payload throws rather than being silently skipped. Echoes never create `unmatched` rows, never route to waits and never update
 `contacts.last_inbound_at` (which would defeat the 24h guard). The reconcile read selects rows filtered
 by `sent_at >= started_at - 5 s`, so an echo that arrived before the job ran counts. `self_ig_scoped_id`
 events are dropped before matching. Rows live 7 days (ADR-0001 retention).
@@ -334,8 +334,8 @@ is the accepted residual enforcement risk.
 | `accounts` (new) | `platform, account_id, send_state (active|paused_abuse|reauth_required|offboarded), sends_paused_until null, pr_tokens numeric, pr_refilled_at, send_tokens numeric, send_refilled_at, rate_factor, rate_until null, paused_reason`; one extra row with `account_id = '*'` for app-wide pauses, seeded by the first migration |
 | `step_executions` | send columns above; `error_class` CHECK list includes `expired` |
 | `runs` | `trigger_comment_at` (shared with ADR-0002) |
-| `outbound_echoes` (new) | as above; one row per bot DM adds ingest volume (ADR-0004), 7-day retention |
-| Jobs (ADR-0001) | `jobs.account_id` NOT NULL for send kinds, claim skips paused accounts and the `'*'` pause and joins `accounts`, `claim` increments `attempts`, `fail` accepts `runAt`, `reschedule` returns the attempt; no separate reconcile job kind |
+| `outbound_echoes` (new) | as above; one row per text-bearing bot DM echo adds ingest volume (ADR-0004), 7-day retention |
+| Jobs (ADR-0001) | `jobs.account_id` NOT NULL for send kinds, claim skips paused accounts and the `'*'` pause and joins `accounts`, `claim` reserves without charging an attempt, activation increments `attempts`, `fail` accepts `runAt`, and `reschedule` refunds only an activated attempt; no separate reconcile job kind |
 | Router (ADR-0002, ADR-0004) | echo branch above; `send_retry_prompt` instead of a direct send; records `account_inactive` for comments of `reauth_required`, `paused_abuse` and `offboarded` accounts and starts no run for them |
 | Automation model (ADR-0003) | `inbox_events.routing_outcome` gains `account_inactive`; run creation skips inactive accounts |
 | Platform port (ADR-0004) | `PlatformError {class, code, subcode, phase}`, `listCommentReplies` (fields `from,text,timestamp`), usage header on every result; the HTTP client never retries a POST itself |
@@ -453,3 +453,5 @@ Meta's usage numbers track our buckets.
 - **Human sign-off**: drmozg@2026-11-28T13:38:25Z
 - **Amendment** (D1 consistency pass: subscription_check account_id and listDead exclusion, counters pre-created at 0, dead unknown send treated as delivered, NUL stripped at ingest, text alignments): signed drmozg@2026-11-28T18:00:22Z
 - **Amendment** (seventh: this service is Meta's webhook receiver, account-less dead jobs by operator script permanently, offboarded send_state with POST /account/offboard): signed drmozg@2026-11-28T19:31:53Z
+
+- **Amendment** (ADR-0001 reservation/activation cross-reference and textless echo policy): user approval 2026-12-01; written 2026-12-01T19:57:23Z by Codex (`gpt-6.1-terra`); trigger: user-approved governance proposal.

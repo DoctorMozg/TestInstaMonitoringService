@@ -1,9 +1,6 @@
-# Proposed amendment: reserve and activate job attempts
+# Amendment: reserve and activate job attempts
 
-**Status:** Proposed; amendment text has not been signed off. The user chose the stronger
-claim protocol during the U60 repair, but has not reviewed this document. Until this amendment
-is accepted, ADR-0001 remains the signed decision and its increment-at-claim rule conflicts
-with the implementation under review.
+**Status:** Accepted by the user on 2026-12-01 as part of the reviewed governance proposal. ADR-0001 records the approved protocol; this RFC preserves its rationale and rollout details.
 
 **Proposed by:** Codex (`gpt-6.1-terra`), 2026-11-30 22:13 UTC, at the orchestrator's request.
 
@@ -29,15 +26,15 @@ or database becomes unavailable before the refund commits.
   `max_attempts` are marked dead rather than handed to a handler.
 - Before invoking a handler, the worker activates the reservation in a transaction. Activation
   locks the job and checks its id, token, `running` status, unstarted marker and unexpired lease;
-  it samples the injected clock after obtaining the lock and checks cancellation before updating.
+  it samples the injected clock after obtaining the lock and checks the worker `AbortSignal` before updating; activation does not look up run cancellation intents.
   A successful activation atomically increments `attempts` and sets `attempt_started = true`.
   It can succeed only once for that reservation. The handler starts only after the activation
   transaction commits and the worker rechecks its drain and lease-deadline state.
 - An expired reservation that never activated is reclaimable without consuming an attempt.
   An activated final attempt remains charged; after lease expiry, claim dead-letters the exhausted
-  job. If the dead transition or its `onDead` hook fails, that transition rolls back and the job
-  stays under its fresh lease for a later dead-mark retry. Its exhausted attempt count prevents
-  it from being activated again.
+  job. If a recoverable dead transition or `onDead` hook failure rolls back to its savepoint and
+  the outer claim transaction commits, the fresh lease remains for a later dead-mark retry. A full
+  transaction rollback cannot guarantee that lease persists. The exhausted count prevents activation.
 - `reschedule` and `release` refund an attempt only when `attempt_started` is true. Settlement,
   requeue and dead-letter transitions clear the marker. Heartbeat locks the row, samples time
   after the lock, and only renews an active, unexpired, uncancelled lease.
@@ -74,7 +71,7 @@ required.
 
 - A reservation abandoned before activation is reclaimable with its attempt count unchanged;
   its final available attempt can subsequently activate.
-- Concurrent activation, a stale token, cancellation after a lock wait and lease expiry cannot
+- Concurrent activation, a stale token, an aborted worker signal after a lock wait and lease expiry cannot
   charge a reservation twice or start a handler without successful activation.
 - An exhausted job whose `onDead` hook fails stays eligible for dead-mark retry, not execution;
   malformed payloads remain visibly dead-lettered.
@@ -85,6 +82,4 @@ required.
 
 ## Sign-off
 
-The user selected the stronger claim protocol during the U60 repair. This proposed text and
-its rollout procedure still require review and human sign-off before replacing the signed
-increment-at-claim decision in ADR-0001 or updating the dependent design document.
+The user approved the proposed ADR-0001 and ADR-0008 amendments and rollout procedures on 2026-12-01. Proposed by Codex (`gpt-6.1-terra`); the prior decision history remains in ADR-0001.
