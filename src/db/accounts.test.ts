@@ -491,6 +491,16 @@ describe(`${ADR_0005_APP_PAUSE}`, () => {
 
     await expect(inTx((tx) => isAppPaused(tx, T0))).rejects.toBeInstanceOf(Error);
   });
+
+  it("does not take a token when the '*' row is missing", async () => {
+    await seed(ACCT_A);
+    await deleteStarRow();
+
+    await expect(take(ACCT_A, 'send', T0)).rejects.toThrow(
+      "takeToken: the app-wide '*' accounts row is missing",
+    );
+    expect((await read(ACCT_A)).sendTokens).toBe(10);
+  });
 });
 
 describe(`${ADR_0005_STAR_ROW}`, () => {

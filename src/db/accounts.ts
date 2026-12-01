@@ -221,8 +221,27 @@ export async function takeToken(
   const db = sqlOf(tx);
   const { tokens, refilledAt, rate, level } = bucketTerms(p.bucket, p.buckets, p.now);
 
+  // Settlement can lock an account before pausing the app, so use that order here too.
+  const account = await db
+    .selectFrom('accounts')
+    .select('id')
+    .where('platform', '=', PLATFORM)
+    .where('account_id', '=', p.accountId)
+    .forUpdate()
+    .executeTakeFirst();
+  if (account === undefined) return { ok: false, reason: 'no_account', retryAt: null };
+
+  // Shared locks allow other takes but serialize each take against app-wide pause writes.
+  const app = await db
+    .selectFrom('accounts')
+    .select('id')
+    .where('platform', '=', PLATFORM)
+    .where('account_id', '=', APP_ACCOUNT_ID)
+    .forShare()
+    .executeTakeFirst();
+  if (app === undefined) throw new Error("takeToken: the app-wide '*' accounts row is missing");
+
   // greatest() keeps a lagging clock from moving refilled_at back, which would credit the skew twice.
-  // The '*' NOT EXISTS reads the statement snapshot, so a racing app pause may miss one take.
   const taken = await sql<{ id: string }>`
     UPDATE accounts
     SET ${tokens} = ${level} - 1,

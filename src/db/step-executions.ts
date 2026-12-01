@@ -214,11 +214,11 @@ export async function latestBySendKey(
   tx: Tx,
   sendKey: string,
 ): Promise<StepExecutionRecord | null> {
-  // id DESC only makes ties on started_at deterministic.
   const row = await sqlOf(tx)
     .selectFrom('step_executions')
     .selectAll()
     .where('send_key', '=', sendKey)
+    .orderBy('attempt', 'desc')
     .orderBy('started_at', 'desc')
     .orderBy('id', 'desc')
     .limit(1)

@@ -366,6 +366,21 @@ describe(`${ADR_0008_ROW_14}`, () => {
     expect(await latest('prompt:nope')).toBeNull();
   });
 
+  it('chooses the later attempt when timestamps tie regardless of ID order', async () => {
+    const older = await inFlight({ id: 'ffffffff-ffff-4fff-8fff-ffffffffffff', attempt: 1 });
+    const newer = await inFlight({ id: '00000000-0000-4000-8000-000000000001', attempt: 2 });
+
+    expect(await latest('prompt:w1')).toMatchObject({ id: newer.id, attempt: 2 });
+    expect(older.id > newer.id).toBe(true);
+  });
+
+  it('chooses the later attempt when the clock moves backward', async () => {
+    await inFlight({ attempt: 1, now: T2 });
+    const later = await inFlight({ attempt: 2, now: T0 });
+
+    expect(await latest('prompt:w1')).toMatchObject({ id: later.id, attempt: 2 });
+  });
+
   it('countUnknownForStep counts across send keys of one step of one run', async () => {
     await finished({ sendKey: 'prompt:w1' }, 'unknown');
     await finished({ sendKey: 'retry:w1:2' }, 'unknown');
