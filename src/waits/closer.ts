@@ -3,7 +3,7 @@ import type { Clock } from '#clock/clock';
 import type { Tx } from '#db/connection';
 import type { WaitEndReason } from '#db/enums';
 import { advanceRun, getRun } from '#db/runs';
-import { closeWaitCas } from '#db/waits';
+import { closeWaitCas, type WaitRecord } from '#db/waits';
 import { enqueue } from '#jobs/enqueue';
 import { stepKey } from '#jobs/kinds';
 import type { PostCommit } from '#shared/post-commit';
@@ -26,7 +26,7 @@ type CloseWaitParams = {
   log: Logger;
 };
 
-function validate(p: CloseWaitParams): void {
+function validate(p: Pick<CloseWaitParams, 'waitId' | 'now' | 'endReason' | 'runEffect'>): void {
   if (typeof p.waitId !== 'string' || p.waitId === '') {
     throw new RangeError(
       `closeWait: waitId must be a non-empty string: ${JSON.stringify(p.waitId)}`,
@@ -91,17 +91,17 @@ async function advance(
   );
 }
 
-// The one closer of every wait (ADR-0002). May throw RestartTransaction: run it under withRestart.
-export async function closeWait(tx: Tx, p: CloseWaitParams): Promise<'closed' | 'already_closed'> {
-  validate(p);
-  const { waitId, to, endReason, runEffect, now, clock, promotion, post, log } = p;
-  const locked = await lockWaitKey(tx, waitId);
-  if (locked === null) throw new Error(`closeWait: no wait with id ${waitId}`);
-
-  const closed = await closeWaitCas(tx, { id: waitId, from: ['open', 'queued'], to, endReason });
+async function settleLockedWait(
+  tx: Tx,
+  p: Pick<CloseWaitParams, 'waitId' | 'to' | 'endReason' | 'runEffect' | 'now' | 'post' | 'log'> & {
+    from: ('open' | 'queued')[];
+  },
+): Promise<WaitRecord | null> {
+  const { waitId, to, endReason, runEffect, now, post, log, from } = p;
+  const closed = await closeWaitCas(tx, { id: waitId, from, to, endReason });
   if (closed === null) {
     post.add(() => log.debug({ waitId, to, endReason }, 'wait already closed; nothing to do'));
-    return 'already_closed';
+    return null;
   }
   post.add(() =>
     log.info({ waitId, runId: closed.runId, status: closed.status, endReason }, 'wait closed'),
@@ -112,6 +112,38 @@ export async function closeWait(tx: Tx, p: CloseWaitParams): Promise<'closed' | 
   } else {
     await endRunForWait(tx, { runId: closed.runId, waitEndReason: endReason, now, post, log });
   }
+
+  return closed;
+}
+
+// The promotion loop already holds the user, wait and run locks; it continues promotion itself.
+export async function closeQueuedWindowGuard(
+  tx: Tx,
+  p: { waitId: string; now: Date; post: PostCommit; log: Logger },
+): Promise<boolean> {
+  const params = {
+    ...p,
+    to: 'expired' as const,
+    endReason: 'window_guard' as const,
+    runEffect: { kind: 'end' },
+  } satisfies Pick<
+    CloseWaitParams,
+    'waitId' | 'now' | 'endReason' | 'runEffect' | 'to' | 'post' | 'log'
+  >;
+  validate(params);
+  const closed = await settleLockedWait(tx, { ...params, from: ['queued'] });
+  return closed !== null;
+}
+
+// The one closer of every wait (ADR-0002). May throw RestartTransaction: run it under withRestart.
+export async function closeWait(tx: Tx, p: CloseWaitParams): Promise<'closed' | 'already_closed'> {
+  validate(p);
+  const { waitId, clock, promotion, post, log } = p;
+  const locked = await lockWaitKey(tx, waitId);
+  if (locked === null) throw new Error(`closeWait: no wait with id ${waitId}`);
+
+  const closed = await settleLockedWait(tx, { ...p, from: ['open', 'queued'] });
+  if (closed === null) return 'already_closed';
 
   await promoteNext(
     tx,

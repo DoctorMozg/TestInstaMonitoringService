@@ -17,7 +17,7 @@ import { registerOnDead } from '#jobs/dead';
 import { SEND_KINDS, stepKey, type JobKind } from '#jobs/kinds';
 import type { DeadJobInfo, OnDeadHook } from '#jobs/port';
 import { metrics } from '#shared/metrics';
-import { PostCommit } from '#shared/post-commit';
+import type { PostCommit } from '#shared/post-commit';
 import { advanceStep } from './advance.ts';
 import { failPrompt, markPromptDelivered } from './prompt-effects.ts';
 import type { EngineConfig } from './send.ts';
@@ -53,7 +53,13 @@ async function advance(
   await advanceStep(tx, { run, hasNextStep, now, post, log });
 }
 
-async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): Promise<void> {
+async function settle(
+  tx: Tx,
+  job: DeadJobInfo,
+  now: Date,
+  deps: Dependencies,
+  post: PostCommit,
+): Promise<void> {
   const { log, config } = deps;
   log.error({ jobId: job.id, kind: job.kind }, 'send job reached dead');
   if (!job.dedupeKey) {
@@ -101,7 +107,6 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
     }
     return;
   }
-  const post = new PostCommit();
   if (job.kind === 'execute_step') {
     await settleStep(tx, job, run, attempt, unknown, now, post, deps);
   } else {
@@ -135,8 +140,6 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
       });
     }
   }
-  // The hook API has no post-commit channel, so a later outer rollback may over-count.
-  post.flush();
 }
 
 async function recordReplyIfNeeded(
@@ -213,6 +216,6 @@ export function registerEngineOnDead(
   deps: Dependencies,
 ): readonly JobKind[] {
   for (const kind of SEND_KINDS)
-    registerOnDead(hooks, kind, (tx, job, now) => settle(tx, job, now, deps));
+    registerOnDead(hooks, kind, (tx, job, now, post) => settle(tx, job, now, deps, post));
   return SEND_KINDS;
 }

@@ -1,6 +1,7 @@
 import { sql } from 'kysely';
 import { sqlOf, type Tx } from '#db/connection';
 import type { Json } from '#db/types';
+import { PostCommit } from '#shared/post-commit';
 import { DEAD_REASONS, KIND_SPECS, isSendKind, type JobKind } from './kinds.ts';
 import type {
   DeadJobInfo,
@@ -61,7 +62,7 @@ export function registerOnDead(
 export async function markDead(
   tx: Tx,
   lease: JobLease,
-  p: { reason: DeadReason; lastError: string; now: Date; hooks: OnDeadRegistry },
+  p: { reason: DeadReason; lastError: string; now: Date; hooks: OnDeadRegistry; post: PostCommit },
 ): Promise<MarkDeadOutcome> {
   if (!(DEAD_REASONS as readonly string[]).includes(p.reason)) {
     throw new RangeError(`markDead: unknown reason "${p.reason}"`);
@@ -74,10 +75,12 @@ export async function markDead(
   // The caller's transaction stays usable after a failure, so a batch caller (claim) can isolate
   // one job's failing hook; the rollback undoes both the mark and the hook's writes.
   await sql`SAVEPOINT mark_dead`.execute(q);
+  const hookPost = new PostCommit();
   try {
-    const outcome = await markAndSettle(tx, lease, p);
+    const outcome = await markAndSettle(tx, lease, p, hookPost);
     // Inside the try: a hook that swallowed a SQL error leaves RELEASE failing, which must roll back.
     await sql`RELEASE SAVEPOINT mark_dead`.execute(q);
+    p.post.add(() => hookPost.flush());
     return outcome;
   } catch (err) {
     await sql`ROLLBACK TO SAVEPOINT mark_dead`.execute(q);
@@ -90,6 +93,7 @@ async function markAndSettle(
   tx: Tx,
   lease: JobLease,
   p: { reason: DeadReason; lastError: string; now: Date; hooks: OnDeadRegistry },
+  post: PostCommit,
 ): Promise<MarkDeadOutcome> {
   const row = await sqlOf(tx)
     .updateTable('jobs')
@@ -127,7 +131,7 @@ async function markAndSettle(
     );
   }
   // A copy, so a hook cannot change the info handed back to the caller.
-  if (hook !== undefined) await hook(tx, { ...info, envelope: { ...info.envelope } }, p.now);
+  if (hook !== undefined) await hook(tx, { ...info, envelope: { ...info.envelope } }, p.now, post);
   return { result: 'ok', dead: { ...info, reason: p.reason } };
 }
 

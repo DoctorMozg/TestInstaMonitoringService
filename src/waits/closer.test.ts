@@ -552,6 +552,45 @@ describe(`${ADR_0002_GUARD}`, () => {
     expectPromotedPrompt(await allJobs(), live.run, live.wait, now);
   });
 
+  it('closes multiple expired queued waits and promotes the next in one transaction', async () => {
+    const first = await seedWait('opened');
+    const staleA = await seedWait('queued', {
+      triggerCommentAt: new Date(T0.getTime() - 8 * DAY_MS),
+    });
+    const staleB = await seedWait('queued', {
+      triggerCommentAt: new Date(T0.getTime() - 9 * DAY_MS),
+    });
+    const live = await seedWait('queued');
+    const now = tick();
+    const post = new PostCommit();
+
+    await expect(
+      inTx(async (tx) => {
+        await closeWait(tx, {
+          ...timeOut(first.wait.id),
+          now,
+          clock,
+          promotion: PROMOTION,
+          post,
+          log: silent,
+        });
+        throw new Error('rollback promotion');
+      }),
+    ).rejects.toThrow('rollback promotion');
+    post.discard();
+    expect((await readWait(first.wait.id)).status).toBe('open');
+    expect((await readWait(staleA.wait.id)).status).toBe('queued');
+    expect((await readWait(staleB.wait.id)).status).toBe('queued');
+    expect((await readRun(staleA.run.id)).status).toBe('active');
+    expect((await readRun(staleB.run.id)).status).toBe('active');
+
+    await close(timeOut(first.wait.id), { now });
+    await expectWindowGuarded(staleA, now);
+    await expectWindowGuarded(staleB, now);
+    expect(await openWaitIds()).toEqual([live.wait.id]);
+    expectPromotedPrompt(await allJobs(), live.run, live.wait, now);
+  });
+
   it('a dm wait past 24 h from contacts.last_inbound_at is expired/window_guard and promotion continues to the next', async () => {
     await setLastInbound(new Date(T0.getTime() - 25 * HOUR_MS));
     const first = await seedWait('opened');

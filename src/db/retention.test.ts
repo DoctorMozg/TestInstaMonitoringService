@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { Insertable, Selectable } from 'kysely';
+import { sql, type Insertable, type Selectable } from 'kysely';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
-import { withTx, type Tx } from './connection.ts';
+import { sqlOf, withTx, type Tx } from './connection.ts';
 import {
   deleteOldEchoes,
   deleteOldInboxEvents,
@@ -96,6 +96,80 @@ async function drain(fn: () => Promise<number>): Promise<number[]> {
   }
   throw new Error(`no empty pass after 20 calls: ${counts.join(',')}`);
 }
+
+// Hold a concurrent update until the retention statement is actually waiting on its row.
+async function sweepAfterConcurrentUpdate(
+  id: string,
+  outcome: 'unmatched' | 'no_match',
+  sweep: (tx: Tx) => Promise<number>,
+): Promise<number> {
+  const client = await tdb.pool.connect();
+  let resolvePid: (pid: number) => void = () => {};
+  const pidReady = new Promise<number>((resolve) => {
+    resolvePid = resolve;
+  });
+  let finished = false;
+  let pending: Promise<number> | undefined;
+  try {
+    await client.query('BEGIN');
+    await client.query('UPDATE inbox_events SET routing_outcome = $1 WHERE id = $2', [outcome, id]);
+    pending = inTx(async (tx) => {
+      const result = await sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(sqlOf(tx));
+      const pid = result.rows[0]?.pid;
+      if (pid === undefined) throw new Error('backend PID missing');
+      resolvePid(pid);
+      return sweep(tx);
+    }).finally(() => {
+      finished = true;
+    });
+    const pid = await Promise.race([
+      pidReady,
+      pending.then(() => {
+        throw new Error('retention finished before reporting its backend');
+      }),
+    ]);
+    const deadline = AbortSignal.timeout(5000);
+    for (;;) {
+      if (finished) throw new Error('retention completed before waiting on the row');
+      const result = await sql<{ pids: number[] }>`SELECT pg_blocking_pids(${pid}) AS pids`.execute(
+        tdb.sql,
+      );
+      if ((result.rows[0]?.pids.length ?? 0) > 0) break;
+      if (deadline.aborted) throw new Error('retention did not wait on the row');
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    await client.query('COMMIT');
+    return await pending;
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+    if (pending !== undefined) await pending;
+  }
+}
+
+describe('retention eligibility after a concurrent update', () => {
+  it('preserves a lead that becomes unmatched while deletion waits', async () => {
+    const id = await seedEvent({ routing_outcome: 'no_match' });
+    const count = await sweepAfterConcurrentUpdate(id, 'unmatched', (tx) =>
+      deleteOldInboxEvents(tx, { before: CUTOFF, limit: 1 }),
+    );
+    expect(count).toBe(0);
+    expect(await eventRow(id)).toMatchObject({ routing_outcome: 'unmatched' });
+  });
+
+  it('does not redact a lead that becomes matched while redaction waits', async () => {
+    const id = await seedEvent({ routing_outcome: 'unmatched' });
+    const count = await sweepAfterConcurrentUpdate(id, 'no_match', (tx) =>
+      redactUnmatched(tx, { before: CUTOFF, limit: 1, now: NOW }),
+    );
+    expect(count).toBe(0);
+    expect(await eventRow(id)).toMatchObject({
+      routing_outcome: 'no_match',
+      redacted_at: null,
+      payload: { text: 'my email is a@b.c' },
+    });
+  });
+});
 
 describe(`${ADR_0001_INBOX_SWEEP}`, () => {
   function sweep(limit: number): Promise<number> {

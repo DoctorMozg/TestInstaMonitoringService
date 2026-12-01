@@ -101,6 +101,7 @@ describe('attempt marker on job transitions', () => {
     const result = await withTx(tdb.db, (tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'failure',
         now: NOW,
@@ -125,6 +126,7 @@ describe('attempt marker on job transitions', () => {
       await expect(
         markDead(tx, lease, {
           hooks: testDeadHooks,
+          post: new PostCommit(),
           reason: 'max_attempts',
           lastError: 'failure',
           now: NOW,

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { sql } from 'kysely';
 import pg from 'pg';
 import pino from 'pino';
+import { PostCommit } from '#shared/post-commit';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { FakeClock } from '../../tests/support/fake-clock.ts';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
@@ -211,7 +212,13 @@ async function deadJob(
     markDead(
       tx,
       { id, leaseToken: job.leaseToken },
-      { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'test failure', now: finishedAt },
+      {
+        hooks: testDeadHooks,
+        post: new PostCommit(),
+        reason: 'max_attempts',
+        lastError: 'test failure',
+        now: finishedAt,
+      },
     ),
   );
   if (outcome.result !== 'ok') throw new Error(`fixture markDead lost the lease of ${id}`);

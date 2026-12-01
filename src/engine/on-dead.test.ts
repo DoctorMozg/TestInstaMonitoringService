@@ -95,7 +95,7 @@ async function setup(steps: unknown[]): Promise<void> {
   });
 }
 
-async function deadStep(): Promise<void> {
+async function deadStep(rollback = false): Promise<void> {
   await withTx(db.db, (tx) =>
     enqueue(tx, {
       kind: 'execute_step',
@@ -107,10 +107,10 @@ async function deadStep(): Promise<void> {
       now,
     }),
   );
-  await deadJob(`step:${runId}:0`);
+  await deadJob(`step:${runId}:0`, rollback);
 }
 
-async function deadJob(key: string): Promise<void> {
+async function deadJob(key: string, rollback = false): Promise<void> {
   await db.sql
     .updateTable('jobs')
     .set({ attempts: 4, payload_v: 2 })
@@ -127,14 +127,17 @@ async function deadJob(key: string): Promise<void> {
   if (job === undefined) throw new Error('expected claimed job');
   const activation = await withTx(db.db, (tx) => activate(tx, job, clock, signal));
   if (activation.status !== 'activated') throw new Error('expected activated job');
-  await withTx(db.db, (tx) =>
-    fail(
-      tx,
-      job,
-      { message: 'bad payload' },
-      { hooks: testDeadHooks, now: current, post: new PostCommit() },
-    ),
-  );
+  const post = new PostCommit();
+  try {
+    await withTx(db.db, async (tx) => {
+      await fail(tx, job, { message: 'bad payload' }, { hooks: testDeadHooks, now: current, post });
+      if (rollback) throw new Error('rollback test');
+    });
+  } catch (err) {
+    post.discard();
+    throw err;
+  }
+  post.flush();
 }
 
 describe('ADR-0001 send jobs with unreadable payloads', () => {
@@ -393,6 +396,28 @@ describe('ADR-0005 dead send outcomes', () => {
       )?.value,
     ).toBe(before + 1);
   });
+  it('does not count an unknown delivery when the dead-mark transaction rolls back', async () => {
+    await setup([
+      { id: 'send', type: 'send_message', text: 'link' },
+      { id: 'next', type: 'send_message', text: 'next' },
+    ]);
+    const key = `step:${runId}:0`;
+    await seedAttempt(key, 'send', 'dm', 'in_flight');
+    const count = async (): Promise<number> =>
+      (await metrics.sendUnknownDeliveredTotal.get()).values.find(
+        (v) => v.labels['channel'] === 'dm',
+      )?.value ?? 0;
+    const before = await count();
+    await expect(deadStep(true)).rejects.toThrow('rollback test');
+    expect(await count()).toBe(before);
+    expect(
+      await db.sql
+        .selectFrom('step_executions')
+        .select('status')
+        .where('send_key', '=', key)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'in_flight' });
+  });
   it('a dead reply_comment advances even when its definition fails strict parsing', async () => {
     await setup([
       { id: 'ack', type: 'reply_comment', invalid: true },
@@ -429,6 +454,29 @@ describe('ADR-0005 dead send outcomes', () => {
         .where('id', '=', runId)
         .executeTakeFirstOrThrow(),
     ).toEqual({ status: 'failed', end_reason: 'send_failed' });
+  });
+  it('a null type is treated as not reply_comment and logged at error', async () => {
+    const errors = vi.spyOn(log, 'error');
+    await setup([{ id: 'bad', type: null }]);
+    await deadStep();
+    expect(
+      errors.mock.calls.some((call) => call[1] === 'dead step has missing or unknown type'),
+    ).toBe(true);
+    errors.mockRestore();
+    expect(
+      await db.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', runId)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'failed', end_reason: 'send_failed' });
+    expect(
+      await db.sql
+        .selectFrom('jobs')
+        .select('id')
+        .where('dedupe_key', '=', `step:${runId}:1`)
+        .executeTakeFirst(),
+    ).toBeUndefined();
   });
   it.each(['unknown', 'in_flight'] as const)(
     'fails a run with an unknown step type and %s attempt',

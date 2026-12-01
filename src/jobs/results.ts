@@ -45,6 +45,7 @@ async function markDeadCounted(
     lastError: p.lastError,
     now: p.now,
     hooks: p.hooks,
+    post: p.post,
   });
   const dead = outcome.dead;
   if (dead !== undefined) {

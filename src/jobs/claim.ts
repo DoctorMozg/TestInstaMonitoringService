@@ -221,7 +221,7 @@ async function markDeadAtClaim(
     const outcome = await markDead(
       tx,
       { id: row.id, leaseToken: row.lease_token },
-      { ...mark, now: ctx.now, hooks: ctx.hooks },
+      { ...mark, now: ctx.now, hooks: ctx.hooks, post: ctx.post },
     );
     if (outcome.dead === undefined) {
       ctx.log.warn(base, 'claim: job lost its lease before markDead');

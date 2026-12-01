@@ -7,7 +7,6 @@ import type { PromptKind, RunEndReason, WaitEndReason } from '#db/enums';
 import type { UserKey } from '#db/locks';
 import { endRun, getRun, lockRun, type RunRecord } from '#db/runs';
 import {
-  closeWaitCas,
   findOpenWait,
   findPromotableQueued,
   lockWait,
@@ -17,6 +16,7 @@ import {
 import { enqueue } from '#jobs/enqueue';
 import { promptKey } from '#jobs/kinds';
 import type { PostCommit } from '#shared/post-commit';
+import { closeQueuedWindowGuard } from './closer.ts';
 import { RestartTransaction } from './user-lock.ts';
 
 export type PromotionConfig = { quietMs: number; skewMs: number };
@@ -142,27 +142,14 @@ export async function promoteNext(
     const now = clock.now();
     assertValidDate('promoteNext', 'now', now);
     if (!windowOpen(wait, reference, now, promotion.skewMs)) {
-      const expired = await closeWaitCas(tx, {
-        id: candidate.id,
-        from: ['queued'],
-        to: 'expired',
-        endReason: 'window_guard',
-      });
-      if (expired === null) continue;
+      const expired = await closeQueuedWindowGuard(tx, { waitId: wait.id, now, post, log });
+      if (!expired) continue;
       post.add(() =>
         log.info(
           { waitId: candidate.id, runId: candidate.runId, promptKind: candidate.promptKind },
           'queued wait expired by its window guard',
         ),
       );
-      // v1 onTimeout is always `end` (ADR-0004).
-      await endRunForWait(tx, {
-        runId: candidate.runId,
-        waitEndReason: 'window_guard',
-        now,
-        post,
-        log,
-      });
       continue;
     }
 

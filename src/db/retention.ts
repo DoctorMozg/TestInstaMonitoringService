@@ -26,6 +26,9 @@ export async function deleteOldInboxEvents(tx: Tx, p: Batch): Promise<number> {
   const db = sqlOf(tx);
   const result = await db
     .deleteFrom('inbox_events')
+    // Recheck eligibility after waiting on a row changed by another transaction.
+    .where('received_at', '<', p.before)
+    .where((eb) => eb('routing_outcome', 'is distinct from', UNMATCHED))
     .where(
       'id',
       'in',
@@ -51,6 +54,9 @@ export async function redactUnmatched(tx: Tx, p: Batch & { now: Date }): Promise
       payload: sql<Json>`CAST(${JSON.stringify({ text: REDACTED })} AS jsonb)`,
       redacted_at: p.now,
     })
+    .where('routing_outcome', '=', UNMATCHED)
+    .where('redacted_at', 'is', null)
+    .where('received_at', '<', p.before)
     .where(
       'id',
       'in',
@@ -83,6 +89,9 @@ export async function redactRunContexts(
       )`,
       context_redacted_at: p.now,
     })
+    .where('ended_at', '<', p.endedBefore)
+    .where('context_redacted_at', 'is', null)
+    .where('ended_at', 'is not', null)
     .where(
       'id',
       'in',
@@ -104,6 +113,7 @@ export async function deleteOldEchoes(tx: Tx, p: Batch): Promise<number> {
   const db = sqlOf(tx);
   const result = await db
     .deleteFrom('outbound_echoes')
+    .where('sent_at', '<', p.before)
     .where(
       'id',
       'in',

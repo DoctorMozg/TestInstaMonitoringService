@@ -7,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
 import { sqlOf, withTx, type Tx } from '#db/connection';
 import type { Json } from '#db/types';
+import { PostCommit } from '#shared/post-commit';
 import { KIND_SPECS, SEND_KINDS, type JobKind } from './kinds.ts';
 import type { DeadJobInfo, JobLease, OnDeadHook } from './port.ts';
 import { listDead, markDead, registerOnDead, retryDead, type DeadReason } from './dead.ts';
@@ -214,12 +215,33 @@ async function blockersOf(started: Started<unknown>): Promise<number[]> {
 }
 
 describe(`${ADR_0001_ON_DEAD}`, () => {
+  it('discards hook callbacks when its savepoint rolls back while the outer transaction commits', async () => {
+    const lease = await seedRunning({ kind: 'wait_timeout' });
+    const hooks = createOnDeadRegistry();
+    let called = 0;
+    registerOnDead(hooks, 'wait_timeout', async (_tx, _job, _now, post) => {
+      post.add(() => {
+        called += 1;
+      });
+      throw new Error('hook failed after scheduling');
+    });
+    const post = new PostCommit();
+    await inTx(async (tx) => {
+      await expect(
+        markDead(tx, lease, { hooks, reason: 'max_attempts', lastError: 'test', now: T2, post }),
+      ).rejects.toThrow('hook failed after scheduling');
+    });
+    post.flush();
+    expect(called).toBe(0);
+    expect((await jobRow(lease.id)).status).toBe('running');
+  });
   it('marks the row dead, clears the lease and runs the hook in the marking transaction', async () => {
     const lease = await seedRunning({ kind: 'wait_timeout', dedupeKey: 'timeout:w-1' });
 
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -259,6 +281,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       inTx(async (tx) => {
         const result = await markDead(tx, lease, {
           hooks: testDeadHooks,
+          post: new PostCommit(),
           reason: 'max_attempts',
           lastError: 'boom',
           now: T2,
@@ -285,6 +308,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       inTx((tx) =>
         markDead(tx, lease, {
           hooks: testDeadHooks,
+          post: new PostCommit(),
           reason: 'max_attempts',
           lastError: 'boom',
           now: T2,
@@ -308,6 +332,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -326,7 +351,13 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       markDead(
         tx,
         { id: lease.id, leaseToken: randomUUID() },
-        { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'boom', now: T2 },
+        {
+          hooks: testDeadHooks,
+          post: new PostCommit(),
+          reason: 'max_attempts',
+          lastError: 'boom',
+          now: T2,
+        },
       ),
     );
 
@@ -346,7 +377,13 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
       markDead(
         tx,
         { id, leaseToken: randomUUID() },
-        { hooks: testDeadHooks, reason: 'max_attempts', lastError: 'boom', now: T2 },
+        {
+          hooks: testDeadHooks,
+          post: new PostCommit(),
+          reason: 'max_attempts',
+          lastError: 'boom',
+          now: T2,
+        },
       ),
     );
 
@@ -361,6 +398,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const first = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -369,6 +407,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const second = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom-2',
         now: T3,
@@ -390,6 +429,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -430,6 +470,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -465,6 +506,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const badReason = inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'nope' as DeadReason,
         lastError: 'boom',
         now: T2,
@@ -475,6 +517,7 @@ describe(`${ADR_0001_ON_DEAD}`, () => {
     const badNow = inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: new Date('x'),
@@ -502,6 +545,7 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'unknown_payload_v',
         lastError: 'unknown_payload_v',
         now: T2,
@@ -525,6 +569,7 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -546,6 +591,7 @@ describe(`${ADR_0001_UNREADABLE}`, () => {
     const result = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,
@@ -566,6 +612,7 @@ describe(`${ADR_0001_ATTEMPTS}`, () => {
     const marked = await inTx((tx) =>
       markDead(tx, lease, {
         hooks: testDeadHooks,
+        post: new PostCommit(),
         reason: 'max_attempts',
         lastError: 'boom',
         now: T2,

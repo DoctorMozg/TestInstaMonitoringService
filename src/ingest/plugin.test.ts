@@ -430,16 +430,23 @@ describe(`${ADR_0004_TWO_ITEMS}`, () => {
 
 describe(`${ADR_0008_ROW_5_ECHO}`, () => {
   it('an echo, a read receipt and an edit in one batch store three rows', async () => {
-    const body = batchWebhook([fixtureEntry('echo'), fixtureEntry('read'), fixtureEntry('edit')]);
+    const echoMid = 'aWdfZAG1faXRlbToxOkVDSE8wMDE';
+    const edit = fixtureEntry('edit');
+    if (!isRecord(edit) || !Array.isArray(edit['messaging'])) throw new Error('missing edit');
+    const message: unknown = edit['messaging'][0];
+    if (!isRecord(message) || !isRecord(message['message_edit'])) throw new Error('missing edit');
+    message['message_edit']['mid'] = echoMid;
+    const body = batchWebhook([fixtureEntry('echo'), fixtureEntry('read'), edit]);
 
     const res = await deliver(bytesOf(body));
 
     expect(res.statusCode).toBe(200);
     const rows = await inboxRows();
     expect(rows.map((r) => r.event_kind).toSorted()).toEqual(['echo', 'message_edit', 'other']);
-    expect(rows.find((r) => r.event_kind === 'echo')?.external_id).toBe(
-      'aWdfZAG1faXRlbToxOkVDSE8wMDE',
-    );
+    expect(rows.find((r) => r.event_kind === 'echo')?.external_id).toBe(echoMid);
+    const editRow = rows.find((r) => r.event_kind === 'message_edit');
+    expect(editRow?.external_id).not.toBe(echoMid);
+    expect(JSON.stringify(editRow?.payload)).toContain(echoMid);
     await expectOneJobPerRow();
   });
 });

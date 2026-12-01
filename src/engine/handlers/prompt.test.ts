@@ -463,6 +463,94 @@ describe('ADR-0005 prompt outcomes', () => {
       ).status,
     ).toBe('unknown');
   });
+  it('reconciles its own latest unknown attempt', async () => {
+    await unknownPrompt();
+    await db.sql
+      .updateTable('jobs')
+      .set({ status: 'done', finished_at: NOW })
+      .where('id', '=', job.id)
+      .execute();
+    await inbound();
+    const retry = await retryJob();
+    const retryAttemptId = randomUUID();
+    const retryKey = `retry:${waitId}:1`;
+    const retryText = "That doesn't look like an email, try again?";
+    await withTx(db.db, async (tx) => {
+      await insertInFlight(tx, {
+        id: retryAttemptId,
+        runId,
+        stepId: 'ask',
+        cursorSeq: 1,
+        sendKey: retryKey,
+        attempt: 1,
+        channel: 'dm',
+        renderedTextHash: textHash(retryText),
+        now: NOW,
+      });
+      await finishAttempt(tx, {
+        id: retryAttemptId,
+        status: 'unknown',
+        errorClass: 'ambiguous',
+        now: NOW,
+      });
+      await insertEcho(tx, {
+        id: randomUUID(),
+        mid: 'retry-echo',
+        accountId: 'account',
+        recipientIgsid: 'person',
+        textHash: textHash(retryText),
+        sentAt: NOW,
+      });
+    });
+    const waitBefore = await db.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('id', '=', waitId)
+      .executeTakeFirstOrThrow();
+    await createSendRetryPromptHandler(deps())({
+      job: retry,
+      body: { waitId, invalidCount: 1 },
+      signal,
+      clock,
+      log,
+    });
+    expect(fake.calls).toHaveLength(0);
+    expect(
+      await db.sql
+        .selectFrom('step_executions')
+        .select(['id', 'status', 'external_id'])
+        .where('send_key', '=', retryKey)
+        .execute(),
+    ).toEqual([{ id: retryAttemptId, status: 'succeeded', external_id: 'retry-echo' }]);
+    expect(
+      await db.sql
+        .selectFrom('step_executions')
+        .select('status')
+        .where('send_key', '=', job.dedupeKey as string)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'unknown' });
+    expect(
+      await db.sql
+        .selectFrom('outbound_echoes')
+        .select('claimed_by_step_execution_id')
+        .where('mid', '=', 'retry-echo')
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ claimed_by_step_execution_id: retryAttemptId });
+    expect(
+      await db.sql
+        .selectFrom('waits')
+        .selectAll()
+        .where('id', '=', waitId)
+        .executeTakeFirstOrThrow(),
+    ).toEqual(waitBefore);
+    expect(
+      await db.sql
+        .selectFrom('jobs')
+        .select('status')
+        .where('id', '=', retry.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'done' });
+  });
   it('a timeout for a closed wait is a no-op', async () => {
     fake.comments.add({ id: 'comment', authorId: 'person', text: 'pricing', timestamp: NOW });
     await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });

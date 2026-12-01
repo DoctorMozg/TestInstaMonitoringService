@@ -1,4 +1,5 @@
 import type { Tx } from '#db/connection';
+import type { PostCommit } from '#shared/post-commit';
 import type { JobKind } from './kinds.ts';
 
 // ADR-0001: stored as jobs.payload = { envelope, body }. payload_v versions body only; the envelope
@@ -49,7 +50,7 @@ export type DeadJobInfo = {
   lastError: string;
 };
 
-export type OnDeadHook = (tx: Tx, job: DeadJobInfo, now: Date) => Promise<void>;
+export type OnDeadHook = (tx: Tx, job: DeadJobInfo, now: Date, post: PostCommit) => Promise<void>;
 
 export type DeadJobView = {
   id: string;

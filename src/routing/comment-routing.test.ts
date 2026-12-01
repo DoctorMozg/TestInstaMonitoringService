@@ -8,6 +8,11 @@ import pino, { type Logger } from 'pino';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ZodError } from 'zod';
 import { FakeClock } from '../../tests/support/fake-clock.ts';
+import { createQueueDriver } from '../../tests/support/queue-driver.ts';
+import { loadConfig } from '#app/config';
+import { createJobHandlers, registerAllOnDead } from '#app/handlers';
+import { disableAutomationWithMode } from '#management/disable';
+import { createFakePlatform } from '#platform/fake/fake-platform';
 import { startTestDatabase, type TestDatabase } from '../../tests/support/postgres.ts';
 import { TRIGGERS, type CommentEvent } from '#automations/triggers';
 import {
@@ -457,25 +462,49 @@ describe(`${ADR_0003_CONCURRENT_DISABLE}`, () => {
     event = await storeComment();
   });
 
-  it('a run created before the disable commits is seen live by the disable', async () => {
+  it('a run created before the disable commits is then cancelled', async () => {
     const routing = holdTx((tx) => routeComment(tx, deps, event, new PostCommit()));
     const inFlight: Promise<unknown>[] = [routing.done];
     try {
       expect(await routing.ready).toBe('started');
       const disabling = startTx((tx) =>
-        disableAutomation(tx, ACCT, automation.id, 'cancel_in_flight'),
+        disableAutomationWithMode(tx, {
+          accountId: ACCT,
+          automationId: automation.id,
+          mode: 'cancel_in_flight',
+          now: clock.now(),
+          newId: randomUUID,
+        }),
       );
       inFlight.push(disabling.done);
       expect(await blockersOf(disabling)).toContain(await routing.pid);
       routing.release();
       await routing.done;
       const disabled = required(await disabling.done, 'the disabled automation');
-      expect(disabled.versionIdsWithLiveRuns).toEqual([automation.currentVersionId]);
+      expect(disabled.requestId).not.toBeNull();
     } finally {
       routing.release();
       await Promise.allSettled(inFlight);
     }
-    expect((await firstRun()).automationId).toBe(automation.id);
+    const run = await firstRun();
+    expect(run.automationId).toBe(automation.id);
+    expect(run.status).toBe('active');
+    const config = loadConfig({ DATABASE_URL: tdb.url, PLATFORM_ADAPTER: 'fake' }, 'worker');
+    const hooks = registerAllOnDead({ log: capture.logger, config, clock });
+    const handlers = createJobHandlers({
+      db: tdb.db,
+      clock,
+      log: capture.logger,
+      gateway: createFakePlatform({ clock }).gateway,
+      config,
+      hooks,
+    });
+    const driver = createQueueDriver({ db: tdb.db, clock, log: capture.logger, handlers, hooks });
+    expect(await driver.runKind('cancel_runs')).toBe(1);
+    expect(await inTx((tx) => getRun(tx, run.id))).toMatchObject({
+      status: 'cancelled',
+      endReason: 'cancelled',
+    });
   });
 
   it('routing that reaches the winner after the disable took its lock records `disabled` and starts no run', async () => {
