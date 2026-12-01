@@ -8,11 +8,11 @@ export const TOKEN_SECRET = 'test-gateway-token-secret';
 export interface ProcessHandle {
   child: ChildProcessWithoutNullStreams;
   output(): string;
-  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>;
 }
 
 export function startProcess(script: string, env: NodeJS.ProcessEnv): ProcessHandle {
-  const child = spawn(process.execPath, [script], { env: { ...process.env, ...env } });
+  const child = spawn(process.execPath, [script], { env });
   let output = '';
   child.stdout.on('data', (data: Buffer) => {
     output = (output + data.toString()).slice(-20000);
@@ -20,9 +20,9 @@ export function startProcess(script: string, env: NodeJS.ProcessEnv): ProcessHan
   child.stderr.on('data', (data: Buffer) => {
     output = (output + data.toString()).slice(-20000);
   });
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-    (resolve, reject) => {
-      child.once('error', reject);
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(
+    (resolve) => {
+      child.once('error', (error) => resolve({ code: null, signal: null, error }));
       child.once('exit', (code, signal) => resolve({ code, signal }));
     },
   );
@@ -70,28 +70,44 @@ export async function waitUntil<T>(
 }
 
 export async function waitHealthy(handle: ProcessHandle, port: number): Promise<void> {
-  await waitUntil(
-    'health endpoint',
-    async () => {
-      if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
-        throw new Error(`Process exited before becoming healthy: ${handle.output()}`);
-      }
-      try {
-        const response = await fetch(`http://127.0.0.1:${String(port)}/healthz`, {
-          signal: AbortSignal.timeout(1000),
-        });
-        return response.status === 200 ? true : undefined;
-      } catch (err) {
-        if (
-          err instanceof TypeError ||
-          (err instanceof DOMException && err.name === 'TimeoutError')
-        )
-          return undefined;
-        throw err;
-      }
-    },
-    30000,
-  );
+  const failed = handle.exited.then((result): never => {
+    throw new Error(
+      `Process exited before becoming healthy: ${result.error?.message ?? String(result.code)}: ${handle.output()}`,
+    );
+  });
+  const deadline = performance.now() + 30000;
+  while (performance.now() < deadline) {
+    const healthy = await Promise.race([
+      failed,
+      (async (): Promise<boolean> => {
+        try {
+          const response = await fetch(`http://127.0.0.1:${String(port)}/healthz`, {
+            signal: AbortSignal.timeout(1000),
+          });
+          if (response.status !== 200) return false;
+          const body: unknown = await response.json();
+          return (
+            typeof body === 'object' && body !== null && 'status' in body && body.status === 'ok'
+          );
+        } catch (err) {
+          if (
+            err instanceof TypeError ||
+            err instanceof SyntaxError ||
+            (err instanceof DOMException && err.name === 'TimeoutError')
+          )
+            return false;
+          throw err;
+        }
+      })(),
+    ]);
+    if (healthy) {
+      // A competing listener can briefly respond while our process fails to bind.
+      await Promise.race([failed, delay(500)]);
+      return;
+    }
+    await Promise.race([failed, delay(100)]);
+  }
+  throw new Error(`Health check timed out: ${handle.output()}`);
 }
 
 export async function waitExit(handle: ProcessHandle, timeoutMs: number): Promise<void> {
@@ -103,6 +119,8 @@ export async function waitExit(handle: ProcessHandle, timeoutMs: number): Promis
         timer = setTimeout(() => reject(new Error('Process exit timed out')), timeoutMs);
       }),
     ]);
+    if (result.error !== undefined)
+      throw new Error(`Process failed to spawn: ${result.error.message}: ${handle.output()}`);
     if (result.code !== 0 || result.signal !== null)
       throw new Error(
         `Process exited ${String(result.code)} / ${String(result.signal)}: ${handle.output()}`,
@@ -120,8 +138,44 @@ export async function stopProcess(handle: ProcessHandle): Promise<void> {
   try {
     await waitExit(handle, 35000);
   } catch (err) {
-    handle.child.kill('SIGKILL');
-    await handle.exited;
+    const killed = handle.child.kill('SIGKILL');
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          handle.exited,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('Process did not exit after SIGKILL')), 5000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (killError) {
+      throw new AggregateError(
+        [err, killError],
+        `Could not stop process (SIGKILL sent: ${String(killed)}): ${handle.output()}`,
+      );
+    }
     throw err;
   }
+}
+
+export async function cleanup(
+  actions: readonly (() => Promise<void>)[],
+  failure?: unknown,
+): Promise<void> {
+  const errors: unknown[] = [];
+  for (const action of actions) {
+    try {
+      await action();
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length > 0) {
+    if (failure !== undefined) errors.unshift(failure);
+    throw new AggregateError(errors, 'Cleanup failed');
+  }
+  if (failure !== undefined) throw failure;
 }

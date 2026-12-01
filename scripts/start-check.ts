@@ -1,6 +1,7 @@
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { PG_IMAGE } from '../tests/support/pg-image.ts';
 import {
+  cleanup,
   freePort,
   processEnv,
   startProcess,
@@ -19,6 +20,7 @@ async function main(): Promise<void> {
   }
   const container = await new PostgreSqlContainer(PG_IMAGE).start();
   const children: ProcessHandle[] = [];
+  let failure: unknown;
   try {
     const apiPort = await freePort();
     let workerPort = await freePort();
@@ -28,19 +30,30 @@ async function main(): Promise<void> {
     children.push(migration);
     await waitExit(migration, 30000);
     const api = startProcess('src/app/api.ts', env);
+    children.push(api);
     const worker = startProcess('src/app/worker.ts', env);
-    children.push(api, worker);
+    children.push(worker);
     await Promise.all([waitHealthy(api, apiPort), waitHealthy(worker, workerPort)]);
-    await Promise.all([stopProcess(api), stopProcess(worker)]);
+    await cleanup([async () => stopProcess(api), async () => stopProcess(worker)]);
     console.log('API and worker start checks passed');
+  } catch (err) {
+    failure = err;
   } finally {
-    await Promise.allSettled(
-      children.map(async (child) => {
-        if (child.child.exitCode === null && child.child.signalCode === null)
-          await stopProcess(child);
-      }),
+    await cleanup(
+      [
+        async () =>
+          cleanup(
+            children.map((child) => async () => {
+              if (child.child.exitCode === null && child.child.signalCode === null)
+                await stopProcess(child);
+            }),
+          ),
+        async () => {
+          await container.stop();
+        },
+      ],
+      failure,
     );
-    await container.stop();
   }
 }
 

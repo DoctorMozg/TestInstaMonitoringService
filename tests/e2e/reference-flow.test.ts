@@ -8,6 +8,7 @@ import { PG_IMAGE } from '../support/pg-image.ts';
 import {
   APP_SECRET,
   TOKEN_SECRET,
+  cleanup,
   freePort,
   processEnv,
   startProcess,
@@ -22,6 +23,7 @@ it('CI runs the reference flow with api and worker as two separate processes tha
   const container = await new PostgreSqlContainer(PG_IMAGE).start();
   const children: ProcessHandle[] = [];
   const client = new pg.Client({ connectionString: container.getConnectionUri() });
+  let failure: unknown;
   try {
     const apiPort = await freePort();
     let workerPort = await freePort();
@@ -32,8 +34,9 @@ it('CI runs the reference flow with api and worker as two separate processes tha
     await waitExit(migration, 30000);
     await client.connect();
     const api = startProcess('src/app/api.ts', env);
+    children.push(api);
     const worker = startProcess('src/app/worker.ts', env);
-    children.push(api, worker);
+    children.push(worker);
     await Promise.all([waitHealthy(api, apiPort), waitHealthy(worker, workerPort)]);
     const base = `http://127.0.0.1:${String(apiPort)}`;
     const accountId = 'e2e-account';
@@ -152,15 +155,25 @@ it('CI runs the reference flow with api and worker as two separate processes tha
       },
       60000,
     );
-    await Promise.all([stopProcess(api), stopProcess(worker)]);
+    await cleanup([async () => stopProcess(api), async () => stopProcess(worker)]);
+  } catch (err) {
+    failure = err;
   } finally {
-    await Promise.allSettled(
-      children.map(async (child) => {
-        if (child.child.exitCode === null && child.child.signalCode === null)
-          await stopProcess(child);
-      }),
+    await cleanup(
+      [
+        async () =>
+          cleanup(
+            children.map((child) => async () => {
+              if (child.child.exitCode === null && child.child.signalCode === null)
+                await stopProcess(child);
+            }),
+          ),
+        async () => client.end(),
+        async () => {
+          await container.stop();
+        },
+      ],
+      failure,
     );
-    await client.end();
-    await container.stop();
   }
 }, 300000);
