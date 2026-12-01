@@ -131,7 +131,14 @@ describe('wait correlation', () => {
           .executeTakeFirstOrThrow()
       ).status,
     ).toBe('open');
+    h.clock.advance(1);
     await h.dm('after', 'person', 'second@example.com');
+    const after = await database.sql
+      .selectFrom('inbox_events')
+      .select('event_at')
+      .where('external_id', '=', 'after')
+      .executeTakeFirstOrThrow();
+    expect(after.event_at.getTime()).toBeGreaterThan(attempt.started_at.getTime());
     await h.driver.drain();
     expect(
       (
@@ -222,9 +229,27 @@ describe('wait correlation', () => {
     expect(waits).toHaveLength(1);
     expect(['satisfied', 'timed_out']).toContain(waits[0]?.status);
     const run = await database.sql.selectFrom('runs').selectAll().executeTakeFirstOrThrow();
-    expect(waits[0]?.status === 'satisfied' ? run.context : run.end_reason).toEqual(
-      waits[0]?.status === 'satisfied' ? { email: 'race@example.com' } : 'timed_out',
+    const answered = waits[0]?.status === 'satisfied';
+    expect(run.status).toBe('ended');
+    expect(run.end_reason).toBe(answered ? 'completed' : 'timed_out');
+    expect(run.context).toEqual(answered ? { email: 'race@example.com' } : {});
+    const inbox = await database.sql
+      .selectFrom('inbox_events')
+      .select('routing_outcome')
+      .where('external_id', '=', 'race')
+      .executeTakeFirstOrThrow();
+    expect(inbox.routing_outcome).toBe(answered ? 'answered' : 'unmatched');
+    expect(h.fake.calls.filter((call) => call.method === 'sendMessage')).toHaveLength(
+      answered ? 1 : 0,
     );
+    expect(
+      await database.sql
+        .selectFrom('step_executions')
+        .selectAll()
+        .where('run_id', '=', run.id)
+        .where('channel', '=', 'dm')
+        .execute(),
+    ).toHaveLength(answered ? 1 : 0);
   });
 
   it('reply before the prompt send is recorded: matched to the open wait', async () => {
@@ -426,8 +451,10 @@ describe('wait correlation', () => {
     await h.seed('post-scoped.json');
     await h.comment('first', 'person', 'first-post');
     await h.driver.drain();
+    h.clock.advance(1);
     await h.comment('second', 'person', 'second-post');
     await h.driver.drain();
+    h.clock.advance(1);
     await h.comment('third', 'person', '17900000000000001');
     await h.driver.drain();
     const open = await database.sql
@@ -466,6 +493,10 @@ describe('wait correlation', () => {
     );
     expect(cancelledQueued).toBeDefined();
     expect(liveQueued).toBeDefined();
+    const cancelledRun = queuedRuns.find((candidate) => candidate.id === cancelledQueued!.run_id);
+    expect(cancelledRun).toBeDefined();
+    expect(run.created_at.getTime()).toBeLessThan(cancelledRun!.created_at.getTime());
+    expect(cancelledQueued!.queued_at!.getTime()).toBeLessThan(liveQueued!.queued_at!.getTime());
     const requestId = randomUUID();
     await withTx(database.db, (tx) =>
       enqueue(tx, {

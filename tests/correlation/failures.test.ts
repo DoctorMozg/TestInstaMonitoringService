@@ -328,6 +328,11 @@ describe('prompt failures', () => {
       .orderBy('id')
       .execute();
     const callsBeforeEdit = structuredClone(h.fake.calls);
+    const contactsBeforeEdit = await database.sql
+      .selectFrom('contacts')
+      .selectAll()
+      .orderBy('id')
+      .execute();
     const waitBeforeEdit = await database.sql.selectFrom('waits').selectAll().execute();
     const runsBeforeEdit = await database.sql.selectFrom('runs').selectAll().execute();
     const executionsBeforeEdit = await database.sql
@@ -377,6 +382,9 @@ describe('prompt failures', () => {
     expect(addedJobs[0]?.status).toBe('done');
     expect(addedJobs[0]?.dedupe_key).toBe(inboxKey(addedInbox[0]!.id));
     expect(h.fake.calls).toEqual(callsBeforeEdit);
+    expect(await database.sql.selectFrom('contacts').selectAll().orderBy('id').execute()).toEqual(
+      contactsBeforeEdit,
+    );
     expect(await database.sql.selectFrom('waits').selectAll().execute()).toEqual(waitBeforeEdit);
     expect(await database.sql.selectFrom('runs').selectAll().execute()).toEqual(runsBeforeEdit);
     expect(

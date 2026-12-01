@@ -73,8 +73,43 @@ describe('identity correlation', () => {
       .selectAll()
       .where('trigger_comment_id', '=', 'second')
       .executeTakeFirstOrThrow();
-    expect(waits.find((w) => w.run_id === secondRun.id)?.status).toBe('queued');
+    const secondWait = waits.find((w) => w.run_id === secondRun.id);
+    expect(secondWait?.status).toBe('queued');
     expect(await database.sql.selectFrom('contact_aliases').selectAll().execute()).toHaveLength(1);
+    await h.dm('first-answer', 'bound', 'first@example.com');
+    await h.driver.drain();
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    h.clock.advance(30_000);
+    await h.driver.drain();
+    const sent = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('id', '=', secondWait!.id)
+      .executeTakeFirstOrThrow();
+    expect(sent.status).toBe('open');
+    expect(sent.contact_igsid).toBe('bound');
+    expect(sent.prompt_sent_at).not.toBeNull();
+    const prompt = await database.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('dedupe_key', '=', `prompt:${sent.id}`)
+      .executeTakeFirstOrThrow();
+    expect(prompt.status).toBe('done');
+    expect(
+      await database.sql
+        .selectFrom('jobs')
+        .selectAll()
+        .where('dedupe_key', '=', `timeout:${sent.id}`)
+        .execute(),
+    ).toHaveLength(1);
+    expect(
+      await database.sql
+        .selectFrom('step_executions')
+        .select('status')
+        .where('run_id', '=', secondRun.id)
+        .where('channel', '=', 'private_reply')
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'succeeded' });
   });
 
   it('rebind target key already holds an `open` wait: no alias, no re-key; `prompt_sent_at` set, `wait_timeout` enqueued, the wait times out on its old key, alert fires', async () => {
