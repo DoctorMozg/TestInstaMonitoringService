@@ -107,6 +107,11 @@ const BEHAVIOR_CHECKS = [
   'runs_status_end_reason_check',
   'runs_ended_at_check',
   'jobs_send_kind_account_check',
+  'step_outcomes_cursor_seq_check',
+  'step_outcomes_reason_check',
+  'step_outcomes_send_key_check',
+  'step_outcomes_status_check',
+  'step_outcomes_step_id_check',
 ];
 
 let tdb: TestDatabase;
@@ -488,7 +493,11 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
   it('migrateToLatest applies all migrations on a fresh database and nothing on a second run', async () => {
     const { db } = await scratchDb('migrate_fresh');
 
-    expect(await migrateToLatest(db)).toEqual(['0001_init', '0002_job_attempt_started']);
+    expect(await migrateToLatest(db)).toEqual([
+      '0001_init',
+      '0002_job_attempt_started',
+      '0003_step_outcomes',
+    ]);
     expect(await migrateToLatest(db)).toEqual([]);
     const history = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(
       sqlOf(db),
@@ -496,12 +505,17 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
     expect(history.rows.map((row) => row.name).toSorted()).toEqual([
       '0001_init',
       '0002_job_attempt_started',
+      '0003_step_outcomes',
     ]);
     const column = await sql<{ default_value: string | null; is_nullable: string }>`
       SELECT column_default AS default_value, is_nullable FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'attempt_started'
     `.execute(sqlOf(db));
     expect(column.rows).toEqual([{ default_value: 'false', is_nullable: 'NO' }]);
+    const outcomeTable = await sql<{
+      name: string | null;
+    }>`SELECT to_regclass('public.step_outcomes')::text AS name`.execute(sqlOf(db));
+    expect(outcomeTable.rows).toEqual([{ name: 'step_outcomes' }]);
     const seeded = await sqlOf(db).selectFrom('accounts').select(['id', 'account_id']).execute();
     expect(seeded).toEqual([{ id: STAR_ID, account_id: '*' }]);
     expect(await migrateToLatest(tdb.db)).toEqual([]);
@@ -529,7 +543,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
         .execute();
     }
 
-    expect(await migrateToLatest(db)).toEqual(['0002_job_attempt_started']);
+    expect(await migrateToLatest(db)).toEqual(['0002_job_attempt_started', '0003_step_outcomes']);
     const result = await sql<{ status: string; attempt_started: boolean }>`
       SELECT status, attempt_started FROM jobs ORDER BY status
     `.execute(kysely);
@@ -692,6 +706,7 @@ describe('test database helper', () => {
     expect(history.rows.map((row) => row.name).toSorted()).toEqual([
       '0001_init',
       '0002_job_attempt_started',
+      '0003_step_outcomes',
     ]);
   });
 });

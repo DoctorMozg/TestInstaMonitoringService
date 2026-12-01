@@ -165,6 +165,16 @@ export interface StepExecutions {
   step_id: string;
 }
 
+export interface StepOutcomes {
+  cursor_seq: number;
+  reason: string;
+  recorded_at: Timestamp;
+  run_id: string;
+  send_key: string;
+  status: string;
+  step_id: string;
+}
+
 export interface Waits {
   account_id: string;
   contact_igsid: string;
@@ -193,5 +203,6 @@ export interface DB {
   outbound_echoes: OutboundEchoes;
   runs: Runs;
   step_executions: StepExecutions;
+  step_outcomes: StepOutcomes;
   waits: Waits;
 }
