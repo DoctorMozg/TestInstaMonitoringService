@@ -521,6 +521,22 @@ describe('identity correlation', () => {
         .execute(),
     ).toHaveLength(0);
     expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason', 'context'])
+        .executeTakeFirstOrThrow(),
+    ).toEqual({
+      status: 'ended',
+      end_reason: 'completed',
+      context: { email: 'valid@example.com' },
+    });
+    expect(
+      replayCase.fake.calls.filter(
+        (call) =>
+          call.method === 'sendMessage' && call.input.text.includes("doesn't look like an email"),
+      ),
+    ).toHaveLength(0);
+    expect(
       (
         await database.sql
           .selectFrom('inbox_events')

@@ -3,6 +3,7 @@ import { pauseAccountUntil } from '#db/accounts';
 import { withTx } from '#db/connection';
 import { deleteOldInboxEvents, redactUnmatched } from '#db/retention';
 import { countUnsentPromptsOlderThan } from '#db/waits';
+import { inboxKey } from '#jobs/kinds';
 import { beforeWrite, success, unknown4xx } from '#platform/fake/scenarios';
 import { batchWebhook } from '../support/webhooks.ts';
 import { createCorrelationHarness } from './harness.ts';
@@ -30,8 +31,12 @@ describe('prompt failures', () => {
     expect(wait.status).toBe('expired');
     expect(wait.end_reason).toBe('send_failed');
     expect(
-      (await database.sql.selectFrom('runs').select('status').executeTakeFirstOrThrow()).status,
-    ).toBe('failed');
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', wait.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'failed', end_reason: 'send_failed' });
     await h.dm('late', 'person', 'test@example.com');
     await h.driver.drain();
     expect(
@@ -101,6 +106,20 @@ describe('prompt failures', () => {
     const day = 24 * 60 * 60 * 1000;
     h.clock.advance(30 * day + 1);
     await withTx(database.db, (tx) =>
+      redactUnmatched(tx, {
+        before: new Date(h.clock.now().getTime() - 90 * day),
+        limit: 1000,
+        now: h.clock.now(),
+      }),
+    );
+    const afterEarlyRedaction = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .where('external_id', '=', 'unmatched')
+      .executeTakeFirstOrThrow();
+    expect(afterEarlyRedaction.redacted_at).toBeNull();
+    expect(JSON.stringify(afterEarlyRedaction.payload)).toContain('private@example.com');
+    await withTx(database.db, (tx) =>
       deleteOldInboxEvents(tx, {
         before: new Date(h.clock.now().getTime() - 30 * day),
         limit: 1000,
@@ -129,6 +148,20 @@ describe('prompt failures', () => {
     expect(JSON.stringify(survivor.payload)).toContain('private@example.com');
     expect(survivor.redacted_at).toBeNull();
     h.clock.advance(60 * day);
+    await withTx(database.db, (tx) =>
+      deleteOldInboxEvents(tx, {
+        before: new Date(h.clock.now().getTime() - 30 * day),
+        limit: 1000,
+      }),
+    );
+    const afterLateDeletion = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .where('external_id', '=', 'unmatched')
+      .executeTakeFirstOrThrow();
+    expect(afterLateDeletion.routing_outcome).toBe('unmatched');
+    expect(afterLateDeletion.redacted_at).toBeNull();
+    expect(JSON.stringify(afterLateDeletion.payload)).toContain('private@example.com');
     await withTx(database.db, (tx) =>
       redactUnmatched(tx, {
         before: new Date(h.clock.now().getTime() - 90 * day),
@@ -284,6 +317,17 @@ describe('prompt failures', () => {
     expect(await h.dm('mid', 'person', 'test@example.com')).toBe(1);
     expect(await h.dm('mid', 'person', 'test@example.com')).toBe(0);
     await h.driver.drain();
+    const inboxBeforeEdit = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .orderBy('id')
+      .execute();
+    const jobsBeforeEdit = await database.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .orderBy('id')
+      .execute();
+    const callsBeforeEdit = structuredClone(h.fake.calls);
     const waitBeforeEdit = await database.sql.selectFrom('waits').selectAll().execute();
     const runsBeforeEdit = await database.sql.selectFrom('runs').selectAll().execute();
     const executionsBeforeEdit = await database.sql
@@ -313,6 +357,26 @@ describe('prompt failures', () => {
       ]),
     );
     await h.driver.drain();
+    const inboxAfterEdit = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .orderBy('id')
+      .execute();
+    const existingInboxIds = new Set(inboxBeforeEdit.map((row) => row.id));
+    expect(inboxAfterEdit.filter((row) => existingInboxIds.has(row.id))).toEqual(inboxBeforeEdit);
+    const addedInbox = inboxAfterEdit.filter((row) => !existingInboxIds.has(row.id));
+    expect(addedInbox).toHaveLength(1);
+    expect(addedInbox[0]?.event_kind).toBe('message_edit');
+    expect(addedInbox[0]?.routing_outcome).toBeNull();
+    const jobsAfterEdit = await database.sql.selectFrom('jobs').selectAll().orderBy('id').execute();
+    const existingJobIds = new Set(jobsBeforeEdit.map((row) => row.id));
+    expect(jobsAfterEdit.filter((row) => existingJobIds.has(row.id))).toEqual(jobsBeforeEdit);
+    const addedJobs = jobsAfterEdit.filter((row) => !existingJobIds.has(row.id));
+    expect(addedJobs).toHaveLength(1);
+    expect(addedJobs[0]?.kind).toBe('process_inbox');
+    expect(addedJobs[0]?.status).toBe('done');
+    expect(addedJobs[0]?.dedupe_key).toBe(inboxKey(addedInbox[0]!.id));
+    expect(h.fake.calls).toEqual(callsBeforeEdit);
     expect(await database.sql.selectFrom('waits').selectAll().execute()).toEqual(waitBeforeEdit);
     expect(await database.sql.selectFrom('runs').selectAll().execute()).toEqual(runsBeforeEdit);
     expect(

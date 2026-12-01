@@ -297,6 +297,22 @@ describe('wait correlation', () => {
           .executeTakeFirstOrThrow()
       ).status,
     ).toBe('timed_out');
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('end_reason')
+          .where('id', '=', firstWait.id)
+          .executeTakeFirstOrThrow()
+      ).end_reason,
+    ).toBe('timed_out');
+    expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', firstWait.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'ended', end_reason: 'timed_out' });
     await database.reset();
     const h = createCorrelationHarness(database);
     await h.seed('two-collects.json');
@@ -386,6 +402,22 @@ describe('wait correlation', () => {
           .executeTakeFirstOrThrow()
       ).status,
     ).toBe('timed_out');
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('end_reason')
+          .where('id', '=', second.id)
+          .executeTakeFirstOrThrow()
+      ).end_reason,
+    ).toBe('timed_out');
+    expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', second.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'ended', end_reason: 'timed_out' });
   });
 
   it("cancelling A's open wait promotes B's queued wait, skipping cancelled runs", async () => {
@@ -467,6 +499,13 @@ describe('wait correlation', () => {
       .selectAll()
       .where('id', '=', next.run_id)
       .executeTakeFirstOrThrow();
+    expect(
+      await database.sql
+        .selectFrom('waits')
+        .select(['status', 'end_reason'])
+        .where('id', '=', open.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'cancelled', end_reason: 'cancelled' });
     expect(next.id).toBe(liveQueued?.id);
     expect(
       await database.sql
@@ -529,5 +568,19 @@ describe('wait correlation', () => {
     expect(expired.status).toBe('expired');
     expect(expired.end_reason).toBe('window_guard');
     expect(expired.timeout_at).toBeNull();
+    expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', expired.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'ended', end_reason: 'window_guard' });
+    expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', promoted.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'ended', end_reason: 'timed_out' });
   });
 });
