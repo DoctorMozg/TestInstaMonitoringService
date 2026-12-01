@@ -15,6 +15,7 @@ import {
   upsertAccountOnPublish,
 } from '#db/accounts';
 import { createDb, destroyDb, sqlOf, withTx, type Db, type Tx } from '#db/connection';
+import { createAutomation } from '#db/automations';
 import { KIND_SPECS, type JobKind } from './kinds.ts';
 import type { ClaimedJob, QueueHealth, SubscriptionHealthEntry } from './port.ts';
 import { enqueue } from './enqueue.ts';
@@ -152,17 +153,29 @@ async function enqueueJob(
   accountId: string | null,
   at: { runAt: Date; createdAt?: Date },
 ): Promise<string> {
-  const result = await inTx((tx) =>
-    enqueue(tx, {
+  const result = await inTx(async (tx) => {
+    const body = BODIES[kind](accountId);
+    if (kind === 'cancel_runs') {
+      const cancel = body as { automationVersionId: string };
+      await createAutomation(tx, {
+        id: randomUUID(),
+        versionId: cancel.automationVersionId,
+        accountId: 'fixture',
+        name: 'fixture',
+        definition: {},
+        now: T0,
+      });
+    }
+    return enqueue(tx, {
       kind,
-      body: BODIES[kind](accountId),
+      body,
       dedupeKey: `test-${randomUUID()}`,
       accountId,
       runAt: at.runAt,
       now: at.createdAt ?? at.runAt,
       envelope: accountId === null ? {} : { accountId },
-    }),
-  );
+    });
+  });
   if (result.status !== 'enqueued') throw new Error(`fixture ${kind} was not enqueued`);
   return result.id;
 }

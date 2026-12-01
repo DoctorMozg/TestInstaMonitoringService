@@ -58,6 +58,12 @@ export interface AutomationVersions {
   version: number;
 }
 
+export interface CancellationIntents {
+  automation_version_id: string;
+  request_id: string;
+  requested_at: Timestamp;
+}
+
 export interface ContactAliases {
   account_id: string;
   comment_author_id: string;
@@ -196,6 +202,7 @@ export interface DB {
   accounts: Accounts;
   automation_versions: AutomationVersions;
   automations: Automations;
+  cancellation_intents: CancellationIntents;
   contact_aliases: ContactAliases;
   contacts: Contacts;
   inbox_events: InboxEvents;

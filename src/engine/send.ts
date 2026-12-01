@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { Clock } from '#clock/clock';
 import { pauseAccountUntil, takeToken, type BucketConfig } from '#db/accounts';
+import { isCancellationPending } from '#db/cancellation-intents';
 import { withTx, type Db, type Tx } from '#db/connection';
 import { getLastInboundAt } from '#db/contacts';
 import type { Channel } from '#db/enums';
@@ -131,6 +132,18 @@ async function prepare(
     }
     const run = await getRun(tx, req.run.id);
     if (run === null) throw new Error(`runAttempt: run ${req.run.id} not found`);
+    if (
+      await isCancellationPending(tx, {
+        automationId: run.automationId,
+        versionId: run.automationVersionId,
+        createdAt: run.createdAt,
+      })
+    ) {
+      if (!(await heartbeat(tx, lease, { clock: deps.clock, leaseMs: 1, signal: req.signal })))
+        throw new StaleLease();
+      fenced(await reschedule(tx, lease, addMs(deps.clock.now(), 5000)));
+      return null;
+    }
     if (req.purpose === 'step' && (run.status !== 'active' || run.cursorSeq !== req.cursorSeq)) {
       const locked = await lockRun(tx, run.id);
       if (locked === null) throw new Error(`runAttempt: run ${run.id} not found`);

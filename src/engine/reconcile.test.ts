@@ -203,6 +203,31 @@ async function reclaim(advanceMs: number): Promise<ClaimedJob> {
 }
 
 describe('ADR-0005 ambiguous sends', () => {
+  it('defers an ambiguous send while cancellation is pending', async () => {
+    await seedAttempt('dm');
+    const cutoff = new Date(NOW.getTime() + 1000);
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'cancel_runs',
+        body: {
+          automationVersionId: run.automationVersionId,
+          requestId: 'cancel',
+          requestedAt: cutoff.toISOString(),
+        },
+        dedupeKey: `cancel:${run.automationVersionId}:cancel`,
+        accountId: 'account',
+        envelope: { accountId: 'account' },
+        runAt: NOW,
+        now: NOW,
+      }),
+    );
+    await sendWithReconcile(deps(), { ...request(), channel: 'dm', text: 'hello' }, handlers);
+    const state = await rows();
+    expect(state.job).toMatchObject({ status: 'queued', attempts: 0 });
+    expect(state.attempts[0]?.status).toBe('in_flight');
+    expect(fake.calls).toHaveLength(0);
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
   it('reconciles an in-flight DM using its matching echo', async () => {
     const req = { ...request(), channel: 'dm' as const, text: 'hello' };
     const attemptId = randomUUID();

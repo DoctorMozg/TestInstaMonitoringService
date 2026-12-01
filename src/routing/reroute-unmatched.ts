@@ -1,4 +1,5 @@
 import { VALIDATORS } from '#automations/validators';
+import { isCancellationPending } from '#db/cancellation-intents';
 import { pgErrorCode, sqlOf, type Tx } from '#db/connection';
 import { getInboxEvent, listUnmatchedFromSender, markRouted } from '#db/inbox-events';
 import { getRun } from '#db/runs';
@@ -26,6 +27,14 @@ export async function rerouteUnmatched(
   if (wait === null || wait.status !== 'open') return;
   const run = await getRun(tx, wait.runId);
   if (run === null) throw new Error(`rerouteUnmatched: missing run ${wait.runId}`);
+  if (
+    await isCancellationPending(tx, {
+      automationId: run.automationId,
+      versionId: run.automationVersionId,
+      createdAt: run.createdAt,
+    })
+  )
+    return;
   const earliest = await earliestAttemptStart(tx, { runId: run.id, cursorSeq: run.cursorSeq });
   if (earliest === null) return;
   const rows = await listUnmatchedFromSender(tx, {

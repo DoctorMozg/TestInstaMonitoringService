@@ -201,6 +201,23 @@ export async function listQueuedOldestFirst(tx: Tx, key: UserKey): Promise<Queue
   }));
 }
 
+// Skip protected runs in SQL so a long cancellation queue is not loaded into memory.
+export async function findPromotableQueued(tx: Tx, key: UserKey): Promise<WaitRecord | null> {
+  const result = await sql<Selectable<Waits>>`
+    SELECT w.* FROM waits AS w
+    JOIN runs AS r ON r.id = w.run_id
+    WHERE w.platform = ${key.platform} AND w.account_id = ${key.accountId}
+      AND w.contact_igsid = ${key.igsid} AND w.status = 'queued' AND r.status = 'active'
+      AND NOT EXISTS (
+        SELECT 1 FROM cancellation_intents AS ci
+        WHERE ci.automation_version_id = r.automation_version_id AND r.created_at < ci.requested_at
+      )
+    ORDER BY w.queued_at, w.id LIMIT 1
+  `.execute(sqlOf(tx));
+  const row = result.rows[0];
+  return row === undefined ? null : toWait(row);
+}
+
 // From the wait state diagram in ADR-0002; queue_full is listed though only insertWait writes it today.
 const WAIT_CLOSE_REASONS = {
   satisfied: ['answered'],

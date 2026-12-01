@@ -200,6 +200,30 @@ async function row(id: string) {
 }
 
 describe('inbound DM routing', () => {
+  it('leaves an input unmatched while cancellation protects its open wait', async () => {
+    await seedWait();
+    const run = await withTx(db.db, (tx) => getRun(tx, runId));
+    if (run === null) throw new Error('missing run');
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'cancel_runs',
+        body: {
+          automationVersionId: run.automationVersionId,
+          requestId: 'req',
+          requestedAt: new Date(NOW.getTime() + 1000).toISOString(),
+        },
+        dedupeKey: `cancel:${run.automationVersionId}:req`,
+        accountId: ACCOUNT,
+        envelope: { accountId: ACCOUNT },
+        now: NOW,
+        runAt: NOW,
+      }),
+    );
+    const id = await send('lead@example.com');
+    expect((await row(id))?.routingOutcome).toBe('unmatched');
+    expect((await withTx(db.db, (tx) => getWait(tx, waitId)))?.status).toBe('open');
+    expect((await withTx(db.db, (tx) => getRun(tx, runId)))?.cursorSeq).toBe(run.cursorSeq);
+  });
   it('rejects malformed decoded message text without updating the contact', async () => {
     await expect(send(42)).rejects.toThrow('Invalid input');
     expect(

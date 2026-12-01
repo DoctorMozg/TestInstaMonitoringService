@@ -31,6 +31,9 @@ function toRow(job: NewJob, ord: number): JobRow {
   if (!Object.hasOwn(KIND_SPECS, kind)) {
     throw new RangeError(`enqueueMany: unknown kind "${String(kind)}" at ${label}`);
   }
+  if (kind === 'cancel_runs') {
+    throw new RangeError('enqueueMany: cancel_runs requires enqueue for its cancellation intent');
+  }
   const spec = KIND_SPECS[kind];
   const dedupeKey = job.dedupeKey;
   if (dedupeKey === '') {

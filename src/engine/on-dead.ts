@@ -2,8 +2,9 @@ import type { Logger } from 'pino';
 import type { Clock } from '#clock/clock';
 import { durationMs } from '#automations/steps';
 import { getVersionById, readRawStepType } from '#db/automations';
+import { isCancellationPending } from '#db/cancellation-intents';
 import type { Tx } from '#db/connection';
-import { endRun, getRun, type RunRecord } from '#db/runs';
+import { endRun, lockRun, type RunRecord } from '#db/runs';
 import { recordDeadReplyUnknown } from '#db/step-outcomes';
 import {
   earliestUnknownAttemptStart,
@@ -20,6 +21,7 @@ import { PostCommit } from '#shared/post-commit';
 import { advanceStep } from './advance.ts';
 import { failPrompt, markPromptDelivered } from './prompt-effects.ts';
 import type { EngineConfig } from './send.ts';
+import { lockWaitKey } from '#waits/user-lock';
 
 type Dependencies = { log: Logger; config: EngineConfig; clock: Clock };
 const DEFAULT_TIMEOUT_MS = durationMs('24h');
@@ -75,18 +77,30 @@ async function settle(tx: Tx, job: DeadJobInfo, now: Date, deps: Dependencies): 
     log.error({ jobId: job.id, kind: job.kind }, 'dead send job has invalid run envelope');
     return;
   }
-  const run = await getRun(tx, job.envelope.runId);
+  const waitId = job.kind === 'execute_step' ? null : job.envelope.waitId;
+  if (job.kind !== 'execute_step') {
+    if (!waitId || waitId.length !== 36 || !UUID_PATTERN.test(waitId)) {
+      log.error({ jobId: job.id, kind: job.kind }, 'dead prompt job has invalid wait envelope');
+      return;
+    }
+    if ((await lockWaitKey(tx, waitId)) === null) return;
+  }
+  const run = await lockRun(tx, job.envelope.runId);
   if (run === null || run.status !== 'active') return;
+  if (
+    await isCancellationPending(tx, {
+      automationId: run.automationId,
+      versionId: run.automationVersionId,
+      createdAt: run.createdAt,
+    })
+  )
+    return;
   if (job.kind === 'execute_step' && job.dedupeKey !== stepKey(run.id, run.cursorSeq)) return;
   const post = new PostCommit();
   if (job.kind === 'execute_step') {
     await settleStep(tx, job, run, attempt, unknown, now, post, deps);
   } else {
-    const waitId = job.envelope.waitId;
-    if (!waitId || waitId.length !== 36 || !UUID_PATTERN.test(waitId)) {
-      log.error({ jobId: job.id, kind: job.kind }, 'dead prompt job has invalid wait envelope');
-      return;
-    }
+    if (waitId === null || waitId === undefined) return;
     // A row lock keeps a closed wait from being counted as delivered. Terminal failures
     // use closeWait's user-key-first ordering instead.
     const wait = unknown ? await lockWait(tx, waitId) : await getWait(tx, waitId);

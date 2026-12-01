@@ -8,6 +8,7 @@ import {
 import { upcast } from '#automations/upcast';
 import { VALIDATORS } from '#automations/validators';
 import { getVersionById } from '#db/automations';
+import { isCancellationPending } from '#db/cancellation-intents';
 import type { Tx } from '#db/connection';
 import { upsertInboundContact } from '#db/contacts';
 import { PLATFORMS, type RoutingOutcome } from '#db/enums';
@@ -154,6 +155,14 @@ export async function routeDm(
   if (wait === null) return 'unmatched';
   const run = await getRun(tx, wait.runId);
   if (run === null) throw new Error(`routeDm: missing run ${wait.runId}`);
+  if (
+    await isCancellationPending(tx, {
+      automationId: run.automationId,
+      versionId: run.automationVersionId,
+      createdAt: run.createdAt,
+    })
+  )
+    return 'unmatched';
   const earliest = await earliestAttemptStart(tx, { runId: run.id, cursorSeq: run.cursorSeq });
   if (
     !acceptsDm({

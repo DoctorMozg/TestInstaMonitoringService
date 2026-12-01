@@ -132,6 +132,39 @@ function deps(): SendDeps {
 }
 
 describe('ADR-0005 prompt delivery', () => {
+  it('defers a queued prompt while its run is protected by cancellation', async () => {
+    const run = await withTx(db.db, (tx) => runRepo.getRun(tx, runId));
+    if (run === null) throw new Error('missing run');
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'cancel_runs',
+        body: {
+          automationVersionId: run.automationVersionId,
+          requestId: 'req',
+          requestedAt: new Date(NOW.getTime() + 1000).toISOString(),
+        },
+        dedupeKey: `cancel:${run.automationVersionId}:req`,
+        accountId: run.accountId,
+        envelope: { accountId: run.accountId },
+        now: NOW,
+        runAt: NOW,
+      }),
+    );
+    await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });
+    expect(fake.calls).toHaveLength(0);
+    const promptJob = await db.sql
+      .selectFrom('jobs')
+      .select(['status', 'attempts'])
+      .where('id', '=', job.id)
+      .executeTakeFirstOrThrow();
+    expect(promptJob).toEqual({ status: 'queued', attempts: 0 });
+    const wait = await db.sql
+      .selectFrom('waits')
+      .select('status')
+      .where('id', '=', waitId)
+      .executeTakeFirstOrThrow();
+    expect(wait.status).toBe('open');
+  });
   it('a private reply prompt binds the recipient and starts its timeout', async () => {
     fake.comments.add({ id: 'comment', authorId: 'recipient', text: 'pricing', timestamp: NOW });
     await createSendPromptHandler(deps())({ job, body: { waitId }, signal, clock, log });

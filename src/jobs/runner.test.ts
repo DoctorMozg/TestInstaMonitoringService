@@ -2254,7 +2254,14 @@ describe(`${ADR_0001_UNKNOWN}`, () => {
 
   it('previous-release v1 fixtures of every kind parse and reach their handler with the parsed body', async () => {
     const ids: string[] = [];
-    for (const kind of JOB_KINDS) ids.push(await enqueueJob(kind));
+    for (const kind of JOB_KINDS)
+      ids.push(
+        await seedRaw({
+          kind,
+          payloadV: 1,
+          payload: { envelope: { accountId: ACCT_A }, body: V1_FIXTURES[kind] },
+        }),
+      );
     const seen: Array<{ kind: string; payloadV: number; body: unknown }> = [];
     const recording: JobHandler = async (ctx) => {
       seen.push({ kind: ctx.job.kind, payloadV: ctx.job.payloadV, body: ctx.body });

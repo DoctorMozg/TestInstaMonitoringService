@@ -2,13 +2,14 @@ import type { Logger } from 'pino';
 import type { Clock } from '#clock/clock';
 import type { Tx } from '#db/connection';
 import { getLastInboundAt } from '#db/contacts';
+import { isCancellationPending } from '#db/cancellation-intents';
 import type { PromptKind, RunEndReason, WaitEndReason } from '#db/enums';
 import type { UserKey } from '#db/locks';
 import { endRun, getRun, lockRun, type RunRecord } from '#db/runs';
 import {
   closeWaitCas,
   findOpenWait,
-  listQueuedOldestFirst,
+  findPromotableQueued,
   lockWait,
   openQueuedWait,
   type WaitRecord,
@@ -111,7 +112,9 @@ export async function promoteNext(
 
   // Candidates go one at a time, oldest first: each outcome decides whether the next is reached.
   /* oxlint-disable no-await-in-loop */
-  for (const candidate of await listQueuedOldestFirst(tx, key)) {
+  for (;;) {
+    const candidate = await findPromotableQueued(tx, key);
+    if (candidate === null) return null;
     // Lock wait then run under the user-key lock, and re-read both after any contention.
     const wait = await lockWait(tx, candidate.id);
     if (wait === null || wait.status !== 'queued') continue;
@@ -126,6 +129,14 @@ export async function promoteNext(
     const run = await lockRun(tx, wait.runId);
     if (run === null) throw new Error(`promoteNext: run ${wait.runId} missing`);
     if (run.status !== 'active') continue;
+    if (
+      await isCancellationPending(tx, {
+        automationId: run.automationId,
+        versionId: run.automationVersionId,
+        createdAt: run.createdAt,
+      })
+    )
+      continue;
     const reference =
       wait.promptKind === 'dm' ? await getLastInboundAt(tx, key) : run.triggerCommentAt;
     const now = clock.now();
@@ -171,5 +182,4 @@ export async function promoteNext(
     return opened;
   }
   /* oxlint-enable no-await-in-loop */
-  return null;
 }

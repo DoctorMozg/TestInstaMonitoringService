@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { Tx } from '#db/connection';
+import { isCancellationPending } from '#db/cancellation-intents';
 import type { PromptKind } from '#db/enums';
 import { endRun, getRun, setRunContact, type RunRecord } from '#db/runs';
 import { countQueued, findOpenWait, insertWait, type WaitRecord } from '#db/waits';
@@ -54,7 +55,15 @@ export async function openOrQueueWait(
   // It does not fence writers that skip the lock; only the overflow CAS below does.
   const current = await getRun(tx, run.id);
   if (current === null) throw new Error(`openOrQueueWait: no run with id ${run.id}`);
-  if (current.status !== 'active' || current.version !== run.version) {
+  if (
+    current.status !== 'active' ||
+    current.version !== run.version ||
+    (await isCancellationPending(tx, {
+      automationId: current.automationId,
+      versionId: current.automationVersionId,
+      createdAt: current.createdAt,
+    }))
+  ) {
     post.add(() =>
       log.info(
         {

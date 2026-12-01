@@ -40,6 +40,8 @@ import {
   type RunStatus,
 } from './enums.ts';
 import { migrateToLatest } from './migrator.ts';
+import { createAutomation } from './automations.ts';
+import { clearCancellationIntent } from './cancellation-intents.ts';
 import type { DB } from './types.ts';
 
 const ADR_0006_ENUMS =
@@ -104,6 +106,7 @@ const ADR_ALLOWED_REASONS: Record<RunStatus, readonly (RunEndReason | null)[]> =
   ...ADR_TERMINAL_REASONS,
 };
 const BEHAVIOR_CHECKS = [
+  'cancellation_intents_request_id_check',
   'runs_status_end_reason_check',
   'runs_ended_at_check',
   'jobs_send_kind_account_check',
@@ -310,6 +313,16 @@ describe(`${ADR_0006_ENUMS}`, () => {
     expect(rows.map((r) => literals(r.def))).toEqual([[...values]]);
   });
 
+  it('rejects an empty cancellation request id', async () => {
+    expect(
+      await outcome(
+        sql`INSERT INTO cancellation_intents (automation_version_id, request_id, requested_at) VALUES (${randomUUID()}::uuid, '', ${T0})`.execute(
+          tdb.sql,
+        ),
+      ),
+    ).toBe('23514 cancellation_intents_request_id_check');
+  });
+
   it('every CHECK is mapped to an enums array or tested by behavior', async () => {
     const { rows } = await sql<{ conname: string }>`
       SELECT conname FROM pg_constraint
@@ -497,6 +510,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       '0001_init',
       '0002_job_attempt_started',
       '0003_step_outcomes',
+      '0004_cancel_intents',
     ]);
     expect(await migrateToLatest(db)).toEqual([]);
     const history = await sql<{ name: string }>`SELECT name FROM kysely_migration`.execute(
@@ -506,6 +520,7 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       '0001_init',
       '0002_job_attempt_started',
       '0003_step_outcomes',
+      '0004_cancel_intents',
     ]);
     const column = await sql<{ default_value: string | null; is_nullable: string }>`
       SELECT column_default AS default_value, is_nullable FROM information_schema.columns
@@ -543,7 +558,11 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
         .execute();
     }
 
-    expect(await migrateToLatest(db)).toEqual(['0002_job_attempt_started', '0003_step_outcomes']);
+    expect(await migrateToLatest(db)).toEqual([
+      '0002_job_attempt_started',
+      '0003_step_outcomes',
+      '0004_cancel_intents',
+    ]);
     const result = await sql<{ status: string; attempt_started: boolean }>`
       SELECT status, attempt_started FROM jobs ORDER BY status
     `.execute(kysely);
@@ -553,6 +572,123 @@ describe(`${ADR_0006_MIGRATIONS}`, () => {
       { status: 'queued', attempt_started: false },
       { status: 'running', attempt_started: true },
     ]);
+  });
+
+  it('backfills pending and dead cancellation jobs but excludes completed jobs', async () => {
+    const { db } = await scratchDb('migrate_cancellation_backfill');
+    await migrateToLatest(db);
+    const q = sqlOf(db);
+    await sql`DROP TABLE cancellation_intents`.execute(q);
+    await sql`DELETE FROM kysely_migration WHERE name = '0004_cancel_intents'`.execute(q);
+    const versionId = randomUUID();
+    await withTx(db, (tx) =>
+      createAutomation(tx, {
+        id: randomUUID(),
+        versionId,
+        accountId: 'acct',
+        name: 'a',
+        definition: {},
+        now: T0,
+      }),
+    );
+    for (const status of ['queued', 'running', 'dead', 'done'] as const) {
+      await q
+        .insertInto('jobs')
+        .values(
+          jobRow({
+            kind: 'cancel_runs',
+            status,
+            payload: {
+              body: {
+                automationVersionId: versionId,
+                requestId: status,
+                requestedAt:
+                  status === 'queued' ? '2026-01-01T00:00:00.1239999Z' : T0.toISOString(),
+              },
+            },
+          }),
+        )
+        .execute();
+    }
+    expect(await migrateToLatest(db)).toEqual(['0004_cancel_intents']);
+    expect(
+      await q
+        .selectFrom('cancellation_intents')
+        .select('request_id')
+        .orderBy('request_id')
+        .execute(),
+    ).toEqual([{ request_id: 'dead' }, { request_id: 'queued' }, { request_id: 'running' }]);
+    await withTx(db, (tx) =>
+      clearCancellationIntent(tx, {
+        versionId,
+        requestId: 'queued',
+        requestedAt: new Date('2026-01-01T00:00:00.1239999Z'),
+      }),
+    );
+    expect(
+      await q
+        .selectFrom('cancellation_intents')
+        .select('request_id')
+        .where('request_id', '=', 'queued')
+        .execute(),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { name: 'empty', body: {}, payload_v: 1 },
+    { name: 'version', body: {}, payload_v: 2 },
+    {
+      name: 'tomorrow',
+      body: { automationVersionId: randomUUID(), requestId: 'x', requestedAt: 'tomorrow' },
+      payload_v: 1,
+    },
+    {
+      name: 'date',
+      body: { automationVersionId: randomUUID(), requestId: 'x', requestedAt: '2026-01-01' },
+      payload_v: 1,
+    },
+    {
+      name: 'numeric',
+      body: { automationVersionId: randomUUID(), requestId: 123, requestedAt: T0.toISOString() },
+      payload_v: 1,
+    },
+    {
+      name: 'extra',
+      body: {
+        automationVersionId: randomUUID(),
+        requestId: 'x',
+        requestedAt: T0.toISOString(),
+        extra: true,
+      },
+      payload_v: 1,
+    },
+  ])('rejects invalid pending cancellation payloads without partial schema', async (invalid) => {
+    const { db } = await scratchDb(`migrate_cancel_invalid_${invalid.name}`);
+    await migrateToLatest(db);
+    const q = sqlOf(db);
+    await sql`DROP TABLE cancellation_intents`.execute(q);
+    await sql`DELETE FROM kysely_migration WHERE name = '0004_cancel_intents'`.execute(q);
+    await q
+      .insertInto('jobs')
+      .values(
+        jobRow({
+          kind: 'cancel_runs',
+          payload: { body: invalid.body },
+          payload_v: invalid.payload_v,
+        }),
+      )
+      .execute();
+    const error = asError(await rejectionOf(migrateToLatest(db)));
+    expect(error.message).toContain('0004_cancel_intents');
+    expect(asError(error.cause).message).toContain(
+      invalid.payload_v === 2
+        ? 'unsupported legacy cancel_runs payload version'
+        : 'invalid legacy cancel_runs body',
+    );
+    const result = await sql<{
+      name: string | null;
+    }>`SELECT to_regclass('public.cancellation_intents')::text AS name`.execute(q);
+    expect(result.rows).toEqual([{ name: null }]);
   });
 
   // jobs is the last CREATE TABLE in 0001_init.sql, so every earlier statement ran before the failure.
@@ -707,6 +843,7 @@ describe('test database helper', () => {
       '0001_init',
       '0002_job_attempt_started',
       '0003_step_outcomes',
+      '0004_cancel_intents',
     ]);
   });
 });

@@ -172,6 +172,29 @@ async function rows() {
 }
 
 describe('ADR-0005 send attempt', () => {
+  it('defers a send while its run is covered by a cancellation request', async () => {
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'cancel_runs',
+        body: {
+          automationVersionId: run.automationVersionId,
+          requestId: 'req',
+          requestedAt: new Date(NOW.getTime() + 1000).toISOString(),
+        },
+        dedupeKey: `cancel:${run.automationVersionId}:req`,
+        accountId: run.accountId,
+        envelope: { accountId: run.accountId },
+        now: NOW,
+        runAt: NOW,
+      }),
+    );
+    await runAttempt(deps(), request(), handlers);
+    const result = await rows();
+    expect(fake.calls).toHaveLength(0);
+    expect(result.attempts).toHaveLength(0);
+    expect(result.job.status).toBe('queued');
+    expect(result.job.attempts).toBe(0);
+  });
   it('rejects a private retry prompt before touching dependencies', async () => {
     await expect(
       runAttempt(

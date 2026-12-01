@@ -458,6 +458,28 @@ describe(`${ADR_0001_SEND_ACCOUNT}`, () => {
 });
 
 describe('enqueueMany rejects invalid input before any statement', () => {
+  it('rejects cancellation jobs before writing any batch entries', async () => {
+    const cancellation: NewJob = {
+      kind: 'cancel_runs',
+      body: {
+        automationVersionId: randomUUID(),
+        requestId: randomUUID(),
+        requestedAt: T0.toISOString(),
+      },
+      dedupeKey: 'cancel:test',
+      accountId: null,
+      runAt: T0,
+      now: T0,
+      envelope: {},
+    };
+    const { error, statements } = await rejectionOf((tx) =>
+      enqueueMany(tx, [subcheck(acct(1)), cancellation]),
+    );
+    expect(error).toBeInstanceOf(RangeError);
+    expect(messageOf(error)).toContain('cancel_runs');
+    expect(statements).toHaveLength(0);
+    await expectNothingWritten();
+  });
   it.each<{ name: string; body: unknown }>([
     { name: 'an unrecognized key', body: { waitId: 'w-1', note: 'SECRET-BODY' } },
     { name: 'a wrong type', body: { waitId: 42 } },

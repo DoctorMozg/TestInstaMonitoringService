@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { sql, type RawBuilder } from 'kysely';
 import { sqlOf, type Tx } from '#db/connection';
 import type { Json } from '#db/types';
+import { insertCancellationIntent, lockCancellationVersion } from '#db/cancellation-intents';
 import { KIND_SPECS, isSendKind } from './kinds.ts';
 import type { EnqueueResult, NewJob } from './port.ts';
 
@@ -80,6 +81,17 @@ export async function enqueue(tx: Tx, job: NewJob): Promise<EnqueueResult> {
   }
   assertEnvelopeMatchesBody(job, parsed.data);
 
+  const versionId =
+    job.kind === 'cancel_runs' ? stringField(parsed.data, 'automationVersionId') : undefined;
+  const requestId = job.kind === 'cancel_runs' ? stringField(parsed.data, 'requestId') : undefined;
+  const requestedAt =
+    job.kind === 'cancel_runs' ? stringField(parsed.data, 'requestedAt') : undefined;
+  if (job.kind === 'cancel_runs') {
+    if (versionId === undefined || requestId === undefined || requestedAt === undefined)
+      throw new Error('enqueue: missing cancellation intent fields');
+    await lockCancellationVersion(tx, versionId);
+  }
+
   // Naming dedupe_key keeps a conflict on any other unique key (the id primary key) loud;
   // ON CONFLICT DO NOTHING never absorbs CHECK violations anyway.
   const row = await sqlOf(tx)
@@ -106,5 +118,17 @@ export async function enqueue(tx: Tx, job: NewJob): Promise<EnqueueResult> {
     .onConflict((oc) => oc.column('dedupe_key').doNothing())
     .returning('id')
     .executeTakeFirst();
+  if (
+    row !== undefined &&
+    versionId !== undefined &&
+    requestId !== undefined &&
+    requestedAt !== undefined
+  ) {
+    await insertCancellationIntent(tx, {
+      versionId,
+      requestId,
+      requestedAt: new Date(requestedAt),
+    });
+  }
   return row === undefined ? { status: 'already_enqueued' } : { status: 'enqueued', id: row.id };
 }

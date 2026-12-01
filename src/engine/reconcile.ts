@@ -1,4 +1,5 @@
 import { withTx, type Tx } from '#db/connection';
+import { isCancellationPending } from '#db/cancellation-intents';
 import { claimMatchingEcho } from '#db/outbound-echoes';
 import { getRun, lockRun, type RunRecord } from '#db/runs';
 import {
@@ -108,6 +109,21 @@ async function prepare(
 ): Promise<Prepared> {
   return transaction(deps, async (tx, post) => {
     const lease = await fence(deps, req, tx);
+    const pendingRun = await getRun(tx, req.run.id);
+    if (pendingRun === null) throw new Error(`sendWithReconcile: run ${req.run.id} not found`);
+    if (
+      pendingRun.status === 'active' &&
+      (await isCancellationPending(tx, {
+        automationId: pendingRun.automationId,
+        versionId: pendingRun.automationVersionId,
+        createdAt: pendingRun.createdAt,
+      }))
+    ) {
+      await fence(deps, req, tx);
+      if ((await reschedule(tx, lease, new Date(deps.clock.now().getTime() + 5000))) !== 'ok')
+        throw new StaleReconcile();
+      return { kind: 'done' };
+    }
     if (req.purpose === 'step') {
       const run = await lockRun(tx, req.run.id);
       if (run === null) throw new Error(`sendWithReconcile: run ${req.run.id} not found`);

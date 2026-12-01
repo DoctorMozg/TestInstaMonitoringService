@@ -21,6 +21,8 @@ import { fail } from '#jobs/results';
 import { PostCommit } from '#shared/post-commit';
 import type { EngineConfig } from './send.ts';
 import { registerEngineOnDead } from './on-dead.ts';
+import { createCancelRunsHandler } from './cancel-runs.ts';
+import { createFakePlatform } from '#platform/fake/fake-platform';
 
 const now = new Date('2026-01-01T00:00:00Z');
 const log = pino({ enabled: false });
@@ -188,6 +190,86 @@ async function openPrompt(): Promise<string> {
 }
 
 describe('ADR-0005 dead send outcomes', () => {
+  it.each(['step', 'prompt'] as const)(
+    'does not advance or deliver a %s when cancellation is pending',
+    async (kind) => {
+      await setup(
+        kind === 'step'
+          ? [
+              { id: 'send', type: 'send_message', text: 'link' },
+              { id: 'next', type: 'send_message', text: 'next' },
+            ]
+          : [{ id: 'ask', type: 'collect_input', timeout: '2h' }],
+      );
+      const waitId = kind === 'prompt' ? await openPrompt() : null;
+      const key = waitId === null ? `step:${runId}:0` : `prompt:${waitId}`;
+      await seedAttempt(key, kind === 'step' ? 'send' : 'ask', 'dm', 'in_flight');
+      await withTx(db.db, (tx) =>
+        enqueue(tx, {
+          kind: 'cancel_runs',
+          body: {
+            automationVersionId: versionId,
+            requestId: 'cancel',
+            requestedAt: new Date(now.getTime() + 1000).toISOString(),
+          },
+          dedupeKey: `cancel:${versionId}:cancel`,
+          accountId: 'acct',
+          envelope: { accountId: 'acct' },
+          runAt: new Date(now.getTime() + 60000),
+          now,
+        }),
+      );
+      if (kind === 'step') await deadStep();
+      else await deadJob(key);
+      expect(
+        await db.sql
+          .selectFrom('runs')
+          .select(['status', 'cursor', 'cursor_seq'])
+          .where('id', '=', runId)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: 'active', cursor: 0, cursor_seq: 0 });
+      expect(
+        await db.sql
+          .selectFrom('step_executions')
+          .select('status')
+          .where('send_key', '=', key)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: 'unknown' });
+      expect(
+        await db.sql
+          .selectFrom('waits')
+          .select(['status', 'prompt_sent_at', 'timeout_at'])
+          .where('run_id', '=', runId)
+          .execute(),
+      ).toEqual(
+        kind === 'prompt' ? [{ status: 'open', prompt_sent_at: null, timeout_at: null }] : [],
+      );
+      clock.advance(60000);
+      const [cancel] = await claim(db.db, { now: clock.now(), limit: 1, leaseMs: 60000, log });
+      if (cancel === undefined || cancel.kind !== 'cancel_runs')
+        throw new Error('expected cancellation job');
+      const activated = await withTx(db.db, (tx) => activate(tx, cancel, clock, signal));
+      if (activated.status !== 'activated') throw new Error('expected cancellation activation');
+      const gateway = createFakePlatform({ clock }).gateway;
+      await createCancelRunsHandler({ db: db.db, clock, log, config, gateway })({
+        job: { ...cancel, attempts: activated.attempts },
+        body: cancel.body,
+        clock,
+        log,
+        signal,
+      });
+      expect(
+        await db.sql
+          .selectFrom('runs')
+          .select('status')
+          .where('id', '=', runId)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: 'cancelled' });
+      expect(
+        await db.sql.selectFrom('waits').select('status').where('run_id', '=', runId).execute(),
+      ).toEqual(kind === 'prompt' ? [{ status: 'cancelled' }] : []);
+    },
+  );
   it('an unknown DM advances the run and increments the channel metric', async () => {
     await setup([
       { id: 'send', type: 'send_message', text: 'link' },
