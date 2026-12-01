@@ -306,12 +306,27 @@ describe('wait correlation', () => {
     );
     await initial.comment('first');
     await initial.driver.drain();
+    const ambiguous = await database.sql
+      .selectFrom('step_executions')
+      .selectAll()
+      .where('channel', '=', 'private_reply')
+      .executeTakeFirstOrThrow();
+    expect(ambiguous.status).toBe('unknown');
     initial.clock.advance(60_000);
     await initial.driver.drain();
     const firstWait = await database.sql.selectFrom('waits').selectAll().executeTakeFirstOrThrow();
-    expect(firstWait.prompt_sent_at).not.toBeNull();
-    expect(firstWait.timeout_at).not.toBeNull();
-    initial.clock.set(firstWait.timeout_at!);
+    expect(firstWait.prompt_sent_at?.getTime()).toBe(ambiguous.started_at.getTime());
+    const expectedTimeout = ambiguous.started_at.getTime() + 24 * 60 * 60 * 1000;
+    expect(firstWait.timeout_at?.getTime()).toBe(expectedTimeout);
+    const timeoutJob = await database.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('dedupe_key', '=', `timeout:${firstWait.id}`)
+      .executeTakeFirstOrThrow();
+    expect(timeoutJob.kind).toBe('wait_timeout');
+    expect(timeoutJob.status).toBe('queued');
+    expect(timeoutJob.run_at.getTime()).toBe(expectedTimeout);
+    initial.clock.set(new Date(expectedTimeout));
     await initial.driver.drain();
     expect(
       (
