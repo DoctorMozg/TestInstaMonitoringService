@@ -20,7 +20,9 @@ import { activate } from '#jobs/activate';
 import { claim } from '#jobs/claim';
 import { enqueue } from '#jobs/enqueue';
 import { ingest } from '#jobs/ingest';
-import { rerouteKey } from '#jobs/kinds';
+import { KIND_SPECS, rerouteKey } from '#jobs/kinds';
+import * as jobResults from '#jobs/results';
+import { createRunner } from '#jobs/runner';
 import type { JobContext } from '#jobs/runner';
 import { PostCommit } from '#shared/post-commit';
 import { metrics } from '#shared/metrics';
@@ -437,6 +439,149 @@ describe('inbound DM routing', () => {
 });
 
 describe('replaying unmatched messages', () => {
+  it('refunds repeated replay contention through the runner and succeeds after release', async () => {
+    const attachment = await send(undefined, NOW);
+    await db.sql
+      .updateTable('inbox_events')
+      .set({ routing_outcome: 'unmatched' })
+      .where('id', '=', attachment)
+      .execute();
+    const answer = await send('buyer@example.com', new Date(NOW.getTime() + 1000));
+    await seedWait();
+    const aliasId = randomUUID();
+    const enqueued = await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'reroute_unmatched',
+        body: { waitId, aliasId },
+        dedupeKey: rerouteKey(waitId, aliasId),
+        accountId: ACCOUNT,
+        envelope: { waitId, accountId: ACCOUNT },
+        runAt: NOW,
+        now: NOW,
+      }),
+    );
+    if (enqueued.status !== 'enqueued') throw new Error('expected job');
+    const jobId = enqueued.id;
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = withTx(db.db, async (tx) => {
+      await sqlOf(tx)
+        .selectFrom('inbox_events')
+        .select('id')
+        .where('id', '=', answer)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+      ready.resolve();
+      await release.promise;
+    });
+    void holder.catch((error: unknown) => ready.reject(error));
+    await ready.promise;
+    const runner = createRunner({
+      db: db.db,
+      clock,
+      log,
+      handlers: { reroute_unmatched: createRerouteUnmatchedHandler(deps()) },
+      concurrency: 1,
+      leaseMs: 60_000,
+      heartbeatMs: 20_000,
+      wallCapMs: 300_000,
+      pollMinMs: 10,
+      pollMaxMs: 50,
+    });
+    try {
+      for (let i = 0; i < KIND_SPECS.reroute_unmatched.maxAttempts + 2; i++) {
+        expect(await runner.runOnce()).toBe(1);
+        const job = await db.sql
+          .selectFrom('jobs')
+          .select(['status', 'attempts', 'run_at', 'attempt_started'])
+          .where('id', '=', jobId)
+          .executeTakeFirstOrThrow();
+        expect(job).toMatchObject({
+          status: 'queued',
+          attempts: 0,
+          attempt_started: false,
+          run_at: new Date(clock.now().getTime() + 5000),
+        });
+        expect((await row(attachment))?.routingOutcome).toBe('unmatched');
+        expect((await withTx(db.db, (tx) => getWait(tx, waitId)))?.invalidCount).toBe(0);
+        clock.advance(5000);
+      }
+    } finally {
+      release.resolve();
+      await holder;
+    }
+    expect(await runner.runOnce()).toBe(1);
+    expect((await row(attachment))?.routingOutcome).toBeNull();
+    expect((await row(answer))?.routingOutcome).toBe('answered');
+    expect(
+      await db.sql
+        .selectFrom('jobs')
+        .select(['status', 'attempts'])
+        .where('id', '=', jobId)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'done', attempts: 1 });
+  });
+  it('does not reschedule a replay whose lease changes after rollback', async () => {
+    const answer = await send('buyer@example.com');
+    await seedWait();
+    const aliasId = randomUUID();
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'reroute_unmatched',
+        body: { waitId, aliasId },
+        dedupeKey: rerouteKey(waitId, aliasId),
+        accountId: ACCOUNT,
+        envelope: { waitId, accountId: ACCOUNT },
+        runAt: NOW,
+        now: NOW,
+      }),
+    );
+    const ctx = await claimContext();
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = withTx(db.db, async (tx) => {
+      await sqlOf(tx)
+        .selectFrom('inbox_events')
+        .select('id')
+        .where('id', '=', answer)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+      ready.resolve();
+      await release.promise;
+    });
+    void holder.catch((error: unknown) => ready.reject(error));
+    await ready.promise;
+    const newToken = randomUUID();
+    const original = jobResults.reschedule;
+    const spy = vi.spyOn(jobResults, 'reschedule').mockImplementation(async (tx, lease, runAt) => {
+      await db.sql
+        .updateTable('jobs')
+        .set({ lease_token: newToken })
+        .where('id', '=', lease.id)
+        .execute();
+      return original(tx, lease, runAt);
+    });
+    try {
+      await createRerouteUnmatchedHandler(deps())(ctx);
+    } finally {
+      spy.mockRestore();
+      release.resolve();
+      await holder;
+    }
+    expect(
+      await db.sql
+        .selectFrom('jobs')
+        .select(['status', 'attempts', 'lease_token', 'attempt_started'])
+        .where('id', '=', ctx.job.id)
+        .executeTakeFirstOrThrow(),
+    ).toMatchObject({
+      status: 'running',
+      attempts: 1,
+      lease_token: newToken,
+      attempt_started: true,
+    });
+    expect((await row(answer))?.routingOutcome).toBe('unmatched');
+  });
   it('holds the replayed row until commit while retention waits', async () => {
     await send('buyer@example.com');
     await seedWait();

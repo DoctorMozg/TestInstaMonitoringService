@@ -1,5 +1,5 @@
 import { VALIDATORS } from '#automations/validators';
-import { sqlOf, type Tx } from '#db/connection';
+import { pgErrorCode, sqlOf, type Tx } from '#db/connection';
 import { getInboxEvent, listUnmatchedFromSender, markRouted } from '#db/inbox-events';
 import { getRun } from '#db/runs';
 import { earliestAttemptStart } from '#db/step-executions';
@@ -7,6 +7,14 @@ import type { PostCommit } from '#shared/post-commit';
 import { lockWaitKey } from '#waits/user-lock';
 import type { RoutingDeps } from './comment-routing.ts';
 import { answerWait, loadWaitContext, messageText, rejectWait } from './dm-routing.ts';
+
+export class ReplayRowContended extends Error {
+  readonly code = '55P03';
+  constructor(cause: unknown) {
+    super('replay inbox row is locked', { cause });
+    this.name = 'ReplayRowContended';
+  }
+}
 
 export async function rerouteUnmatched(
   tx: Tx,
@@ -31,13 +39,18 @@ export async function rerouteUnmatched(
   const invalid: string[] = [];
   for (const candidate of rows) {
     // Retention locks batches in a different order; fail rather than deadlock and retry the job.
-    await sqlOf(tx)
-      .selectFrom('inbox_events')
-      .select('id')
-      .where('id', '=', candidate.id)
-      .forUpdate()
-      .noWait()
-      .executeTakeFirst();
+    try {
+      await sqlOf(tx)
+        .selectFrom('inbox_events')
+        .select('id')
+        .where('id', '=', candidate.id)
+        .forUpdate()
+        .noWait()
+        .executeTakeFirst();
+    } catch (err) {
+      if (pgErrorCode(err) === '55P03') throw new ReplayRowContended(err);
+      throw err;
+    }
     const row = await getInboxEvent(tx, candidate.id);
     if (row === null || row.routingOutcome !== 'unmatched' || row.redactedAt !== null) continue;
     const text = messageText(row);

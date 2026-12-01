@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { withTx, type Tx } from '#db/connection';
 import { getInboxEvent, markRouted } from '#db/inbox-events';
-import { complete, release } from '#jobs/results';
+import { complete, release, reschedule } from '#jobs/results';
 import type { JobContext, JobHandler } from '#jobs/runner';
 import { metrics } from '#shared/metrics';
 import { PostCommit } from '#shared/post-commit';
@@ -9,8 +9,9 @@ import { withRestart } from '#waits/user-lock';
 import { ReparseFailure, routeComment, type RoutingDeps } from './comment-routing.ts';
 import { routeDm } from './dm-routing.ts';
 import { storeEcho } from './echoes.ts';
-import { rerouteUnmatched } from './reroute-unmatched.ts';
+import { ReplayRowContended, rerouteUnmatched } from './reroute-unmatched.ts';
 
+const REPLAY_CONTENTION_DELAY_MS = 5_000;
 const inboxBody = z.object({ inboxEventId: z.string().min(1) });
 const rerouteBody = z.object({ waitId: z.string().min(1), aliasId: z.string().min(1) });
 class LeaseLost extends Error {
@@ -31,6 +32,22 @@ async function execute(deps: RoutingDeps, ctx: JobContext, route: Route): Promis
   } catch (err) {
     if (err instanceof LeaseLost) {
       deps.log.warn({ job_id: ctx.job.id, job_kind: ctx.job.kind }, 'routing job lease lost');
+      return;
+    }
+    if (err instanceof ReplayRowContended && ctx.job.kind === 'reroute_unmatched') {
+      const runAt = new Date(deps.clock.now().getTime() + REPLAY_CONTENTION_DELAY_MS);
+      const result = await withTx(deps.db, (tx) => reschedule(tx, lease, runAt));
+      if (result === 'lease_lost') {
+        deps.log.warn(
+          { job_id: ctx.job.id, job_kind: ctx.job.kind },
+          'routing reschedule lease lost',
+        );
+      } else {
+        deps.log.info(
+          { job_id: ctx.job.id, job_kind: ctx.job.kind },
+          'replay deferred for inbox row contention',
+        );
+      }
       return;
     }
     if (!(err instanceof ReparseFailure)) throw err;
