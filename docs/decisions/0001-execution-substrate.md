@@ -135,8 +135,8 @@ Rules:
 - Fencing: a stale holder's `complete`, `fail`, `reschedule` and step-result write affect 0 rows. The
   result transaction calls `complete` first, so the `jobs` row is locked before any state write, and
   the pre-send `in_flight` write is fenced the same way. A heartbeat that returns 0 rows aborts the
-  job through its `AbortSignal` and prevents a call that has not started; it cannot retract a
-  platform call already in flight.
+  job through its `AbortSignal`. The adapter may still be invoked with that signal; its contract
+  requires abort before a platform write to reject before writing, but cannot retract an in-flight write.
 - Claim guard: the claim filter is the first guard on paused accounts; `send()` re-checks
   `send_state` and `sends_paused_until` at send time (ADR-0005). A paused account therefore also
   stalls its non-sending `execute_step` jobs. This is accepted: a paused account's runs are
@@ -275,7 +275,8 @@ Testcontainers Postgres tests, Clock injected:
 - The reclaim branch uses its index (`EXPLAIN` on a table with many `done` rows).
 - Fencing: a worker blocked past its lease cannot commit; only the reclaiming worker's result is
   recorded, the stale transaction rolls back and logs 0 rows. A heartbeat returning 0 rows aborts
-  the job and prevents calls that have not started; an in-flight call cannot be retracted.
+  the job; an adapter invoked with an aborted signal rejects before a not-yet-started platform
+  write, while an in-flight write cannot be retracted.
 - A job enqueued in a rolled-back transaction never runs.
 - Enqueue conflict returns "already enqueued" and the caller's state change still commits; a
   legitimate second job (`retry:<wait_id>:2`, `prompt:<wait_id>` for a promoted wait) is enqueued, an
