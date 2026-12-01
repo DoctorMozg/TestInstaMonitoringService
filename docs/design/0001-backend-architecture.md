@@ -109,7 +109,7 @@ What is given:
 
 | ADR | Decision | Status | Covers | Body hash |
 |---|---|---|---|---|
-| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | 814434c4a875 |
+| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | f286f8c7dca4 |
 | [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | 80a9bcf807f8 |
 | [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | 04a794135952 |
 | [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | 372906e93e57 |
@@ -1517,3 +1517,5 @@ state and `POST /account/offboard`, ADR-0005, ADR-0003, ADR-0008 rows 13, 20).
 - **Premise verified** (U33: nothing else in the product consumes the comment and messaging webhooks; product owner answer): signed drmozg@2026-11-28T20:22:13Z
 - **Premises verified** (U24, U25, U26, U29, U32 verified; U36 partly verified at N = 10,000 active accounts; product owner answers): signed drmozg@2026-11-28T21:09:24Z
 - **Amendment** (reservation/activation, cancellation sequence fence and coordinated rollout): approved by the user on 2026-12-01; synchronization written by Codex (`gpt-6.1-terra`), 2026-12-01T20:04:45Z; trigger: user-approved governance proposal.
+
+- **Echo-policy clarification**: the user separately selected skipping echoes with absent text; empty text remains eligible for storage (ADR-0005).

@@ -37,7 +37,7 @@ or database becomes unavailable before the refund commits.
   transaction rollback cannot guarantee that lease persists. The exhausted count prevents activation.
 - `reschedule` and `release` refund an attempt only when `attempt_started` is true. Settlement,
   requeue and dead-letter transitions clear the marker. Heartbeat locks the row, samples time
-  after the lock, and only renews an active, unexpired, uncancelled lease.
+  after the lock, and renews only an active, unexpired lease when the worker’s `AbortSignal` is not aborted.
 - A drain stops new dispatch. A claim that returns after drain starts is left to expire without
   activation. The runner reserves capacity for pending claims, so overlapping polls cannot each
   dispatch the same available worker slots.
