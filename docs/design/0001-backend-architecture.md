@@ -1511,7 +1511,7 @@ state and `POST /account/offboard`, ADR-0005, ADR-0003, ADR-0008 rows 13, 20).
 - **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T18:35:58Z
 - **Human sign-off**: drmozg@2026-11-28T18:35:20Z
-- **ADRs**: docs/decisions/0001 to 0008, read with all five signed amendments in force.
+- **ADRs**: docs/decisions/0001 to 0008, read with all seven earlier signed amendments and the approved 2026-12-01 amendment in force.
 - **Amendment** (sixth: disabled-only comments record no_match, migration wording aligned with ADR-0008, redaction/metrics/enqueue/per-account-pause text alignments): signed drmozg@2026-11-28T18:45:41Z
 - **Amendment** (seventh: this service is Meta's webhook receiver, account-less dead jobs by operator script permanently, offboarded send_state with POST /account/offboard): signed drmozg@2026-11-28T19:31:53Z
 - **Premise verified** (U33: nothing else in the product consumes the comment and messaging webhooks; product owner answer): signed drmozg@2026-11-28T20:22:13Z
