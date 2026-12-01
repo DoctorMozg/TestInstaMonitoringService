@@ -18,7 +18,8 @@ import { RestartTransaction } from '#waits/user-lock';
 import { activate } from '#jobs/activate';
 import { claim } from '#jobs/claim';
 import { enqueue } from '#jobs/enqueue';
-import { SEND_KINDS } from '#jobs/kinds';
+import { KIND_SPECS, SEND_KINDS } from '#jobs/kinds';
+import { createRunner } from '#jobs/runner';
 import { fail } from '#jobs/results';
 import { PostCommit } from '#shared/post-commit';
 import type { EngineConfig } from './send.ts';
@@ -139,6 +140,70 @@ async function deadJob(key: string): Promise<void> {
 describe('ADR-0001 send jobs with unreadable payloads', () => {
   it('registers exactly the send kinds', () => {
     expect(registered).toEqual(SEND_KINDS);
+  });
+  it('a future-version send reaches the unknown-version cap and settles its run without an attempt', async () => {
+    await setup([{ id: 'send', type: 'send_message', text: 'link' }]);
+    const key = `step:${runId}:0`;
+    await withTx(db.db, (tx) =>
+      enqueue(tx, {
+        kind: 'execute_step',
+        body: { runId, cursorSeq: 0 },
+        dedupeKey: key,
+        accountId: 'acct',
+        envelope: { runId, accountId: 'acct' },
+        runAt: now,
+        now,
+      }),
+    );
+    await db.sql
+      .updateTable('jobs')
+      .set({ payload_v: KIND_SPECS.execute_step.currentPayloadV + 1 })
+      .where('dedupe_key', '=', key)
+      .execute();
+    let handled = 0;
+    const runner = createRunner({
+      db: db.db,
+      clock,
+      log,
+      hooks: testDeadHooks,
+      handlers: {
+        execute_step: async () => {
+          handled++;
+        },
+      },
+      concurrency: 1,
+      leaseMs: 60000,
+      heartbeatMs: 10000,
+      wallCapMs: 300000,
+      pollMinMs: 100,
+      pollMaxMs: 1000,
+    });
+    await runner.runOnce();
+    const released = await db.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('dedupe_key', '=', key)
+      .executeTakeFirstOrThrow();
+    expect(released).toMatchObject({ status: 'queued', first_released_at: now, attempts: 0 });
+    clock.advance(24 * 60 * 60 * 1000 + 1);
+    await runner.runOnce();
+    const dead = await db.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('dedupe_key', '=', key)
+      .executeTakeFirstOrThrow();
+    expect(dead).toMatchObject({ status: 'dead', last_error: 'unknown_payload_v' });
+    expect(handled).toBe(0);
+    expect(
+      await db.sql.selectFrom('step_executions').select('id').where('run_id', '=', runId).execute(),
+    ).toEqual([]);
+    expect(
+      await db.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', runId)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'failed', end_reason: 'send_failed' });
   });
   it('a known send kind reaches dead and fails its run without an attempt', async () => {
     await setup([{ id: 'send', type: 'send_message', text: 'link' }]);

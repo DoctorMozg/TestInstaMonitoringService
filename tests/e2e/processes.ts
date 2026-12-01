@@ -16,16 +16,17 @@ export interface ProcessHandle {
 export function startProcess(
   script: string,
   env: NodeJS.ProcessEnv,
-  options: { observeListening?: boolean } = {},
+  options: { observeListening?: boolean; preload?: string } = {},
 ): ProcessHandle {
   const observe = options.observeListening ?? true;
   const probe = fileURLToPath(new URL('./listen-probe.ts', import.meta.url));
+  const imports = options.preload === undefined ? [] : ['--import', options.preload];
   const child = observe
-    ? spawn(process.execPath, ['--import', probe, script], {
+    ? spawn(process.execPath, ['--import', probe, ...imports, script], {
         env,
         stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       })
-    : spawn(process.execPath, [script], { env });
+    : spawn(process.execPath, [...imports, script], { env });
   const listeningPorts = observe ? new Set<number>() : null;
   child.on('message', (message: unknown) => {
     if (

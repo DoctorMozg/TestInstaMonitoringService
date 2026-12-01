@@ -287,7 +287,7 @@ describe(`${ADR_0008_ROW_13_ENVELOPE}`, () => {
     expect(error.code).toBe('internal');
     expect(res.body).not.toContain(INTERNAL_DETAIL);
     expect(res.body).not.toContain('could not connect');
-    // The log may carry the error object; only the response must not echo it.
+    expect(logLines.join('')).not.toContain(INTERNAL_DETAIL);
     const errorReqIds = logLines
       .map((line) => JSON.parse(line) as { level: number; reqId?: unknown })
       .filter((entry) => entry.level === PINO_ERROR_LEVEL)

@@ -144,7 +144,7 @@ beforeAll(async () => {
       callback();
     },
   });
-  app = Fastify();
+  app = Fastify({ logger: { level: 'error', stream: sink } });
   await app.register(managementPlugin, {
     routes: [
       createAutomationRoutes({
@@ -306,6 +306,23 @@ function accountRowsOf(accountId: string) {
 }
 
 describe(`${ADR_0008_ROW_13_CREATE}`, () => {
+  it('does not log message text from a failed database insert', async () => {
+    const marker = 'private_customer_message_marker';
+    const definition = definitionFor('pricing', [{ ...ACK, text: `${marker}\u0000` }, ASK, LINK]);
+
+    const res = await call('POST', '/v1/automations', {
+      body: { name: 'Pricing', definition },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).not.toContain(marker);
+    const errors = errorLogs();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ msg: 'management request failed', error_class: 'error' });
+    expect(errors[0]?.['reqId']).toEqual(expect.any(String));
+    expect(logLines.join('')).not.toContain(marker);
+  });
+
   it('create answers 201 with the automation, version 1 and no warnings', async () => {
     const created = await create('Pricing', PRICING);
 

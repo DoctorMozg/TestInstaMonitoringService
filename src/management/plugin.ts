@@ -41,7 +41,10 @@ function handleError(err: unknown, request: FastifyRequest, reply: FastifyReply)
   if (status !== null && err instanceof Error) {
     return reply.status(status).send(envelope('invalid_request', err.message));
   }
-  request.log.error({ err }, 'management request failed');
+  // Database error fields can contain customer message text, including in nested context.
+  const errorClass =
+    err instanceof TypeError ? 'type_error' : err instanceof Error ? 'error' : 'non_error';
+  request.log.error({ error_class: errorClass }, 'management request failed');
   return reply.status(500).send(envelope('internal', 'internal error'));
 }
 
