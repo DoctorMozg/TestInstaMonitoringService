@@ -275,7 +275,7 @@ Testcontainers Postgres tests, Clock injected:
 - The reclaim branch uses its index (`EXPLAIN` on a table with many `done` rows).
 - Fencing: a worker blocked past its lease cannot commit; only the reclaiming worker's result is
   recorded, the stale transaction rolls back and logs 0 rows. A heartbeat returning 0 rows aborts
-  the job before any platform call.
+  the job and prevents calls that have not started; an in-flight call cannot be retracted.
 - A job enqueued in a rolled-back transaction never runs.
 - Enqueue conflict returns "already enqueued" and the caller's state change still commits; a
   legitimate second job (`retry:<wait_id>:2`, `prompt:<wait_id>` for a promoted wait) is enqueued, an
