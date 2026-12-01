@@ -71,7 +71,7 @@ The decision trail with timestamps is in the `## Decisions` and `## Lessons` sec
 ## Designed, not built
 
 - **Instagram adapter:** ADR-0008 row 11 and ADR-0005's error table specify the `ExistingIntegration` shim. Only the fake adapter runs; Instagram startup requires a credential and then fails naming the unbuilt `ExistingIntegration` adapter.
-- **Operator scripts:** ADR-0008 row 16 and its seventh amendment specify `redecode` for decode-fallback recovery and `retry-dead` for account-less dead-job recovery; operators cannot run these scripts in v1.
+- **Operator scripts:** ADR-0008 row 16 and its seventh amendment specify `scripts/redecode.ts` for decode-fallback recovery and `scripts/retry-dead.ts` for account-less dead-job recovery; operators cannot run these scripts in v1.
 - **Load tests:** ADR-0004's load and readiness checks and ADR-0008 row 16's 1,000-entry follow-on are not implemented. Design premises U18, U19 and U34 remain unmeasured and the webhook body limit keeps Fastify's 1 MiB default.
 - **Management operations:** ADR-0008 row 13 and ADR-0005 specify runs, inbox, account, resume, offboard and dead-job routes. `GET /v1/runs`, `GET /v1/runs/:id`, `GET /v1/inbox-events`, `GET /v1/account`, `POST /v1/account/resume`, `POST /v1/account/offboard`, `GET /v1/dead-jobs` and `POST /v1/dead-jobs/:id/retry` are absent; account resume and offboarding require SQL.
 - **Maintenance ticker and retention sweep:** ADR-0008 rows 12 and 17, ADR-0001 retention and ADR-0007 row 5 specify scheduled maintenance. Retention queries are tested but are not scheduled.
