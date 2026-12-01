@@ -361,7 +361,7 @@ direction of more generality (upcast to `schemaVersion: 2`).
 ## Provenance / Links
 
 - **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
-- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
+- **Current implementation**: a v1 implementation is present in this repository; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:04:03Z
 - **Amendment** (sixth: disabled-only comments record no_match, migration wording aligned with ADR-0008, redaction/metrics/enqueue/per-account-pause text alignments): signed drmozg@2026-11-28T18:45:41Z

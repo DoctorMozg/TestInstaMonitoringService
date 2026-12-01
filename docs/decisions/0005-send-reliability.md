@@ -449,7 +449,7 @@ Meta's usage numbers track our buckets.
 ## Provenance / Links
 
 - **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
-- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
+- **Current implementation**: a v1 implementation is present in this repository; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:38:25Z
 - **Amendment** (D1 consistency pass: subscription_check account_id and listDead exclusion, counters pre-created at 0, dead unknown send treated as delivered, NUL stripped at ingest, text alignments): signed drmozg@2026-11-28T18:00:22Z

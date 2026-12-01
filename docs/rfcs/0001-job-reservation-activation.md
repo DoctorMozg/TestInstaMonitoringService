@@ -77,7 +77,8 @@ required.
 - Concurrent activation, a stale token, an aborted worker signal after a lock wait and lease expiry cannot
   charge a reservation twice or start a handler without successful activation.
 - An exhausted job whose `onDead` hook fails stays eligible for dead-mark retry, not execution;
-  rows with malformed envelopes or absent bodies remain visibly dead-lettered.
+  malformed envelopes or absent bodies are dead-lettered when the marking transaction succeeds;
+  a failed hook leaves the transition to be retried.
 - Release and reschedule refund only activated attempts; a stale lease cannot settle a newer one.
 - Drain during claim or activation does not dispatch a new handler after drain has begun.
 - Migration tests cover both a fresh database and a database with old running leases. Deployment

@@ -155,7 +155,7 @@ Names are initial; thresholds are the ones the owning ADR states, or a starting 
 ## Provenance / Links
 
 - **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
-- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
+- **Current implementation**: a v1 implementation is present in this repository; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T15:40:05Z
 - **Human sign-off**: drmozg@2026-11-28T15:39:42Z
 - **Amendment** (D1 panel follow-ups: migrate.ts in app/, dead subscription_check handling, ADR-0008 rows 15-19 and ingest batching, as applicable): signed drmozg@2026-11-28T16:11:23Z

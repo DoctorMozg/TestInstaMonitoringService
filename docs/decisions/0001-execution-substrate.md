@@ -289,7 +289,7 @@ Testcontainers Postgres tests, Clock injected:
   than 24 h it goes `dead` with `unknown_payload_v` visible in `listDead`; a successful handling
   clears `first_released_at`. Previous-release fixtures run.
 - Reader removal is blocked while a non-terminal job of that kind and version exists.
-- `release` and `reschedule` refund only activated attempts; `fail` keeps an activated attempt; `retryDead` resets to `queued` with `attempts = 0`; `onDead` runs in the marking transaction and its callbacks run only after commit. Concurrent, stale, expired or abort-signalled activation cannot double-charge; drain during claim or activation cannot dispatch; a failed dead hook remains retryable and rows with malformed envelopes become dead. Migration tests cover fresh and legacy running rows.
+- `release` and `reschedule` refund only activated attempts; `fail` keeps an activated attempt; `retryDead` resets to `queued` with `attempts = 0`; `onDead` runs in the marking transaction and its callbacks run only after commit. Concurrent, stale, expired or abort-signalled activation cannot double-charge; drain during claim or activation cannot dispatch; a failed dead hook remains retryable and rows with malformed envelopes become dead when marking succeeds. Migration tests cover fresh and legacy running rows.
 - Claim skips send kinds of paused and `paused_abuse` accounts, and all send kinds while `'*'` is paused.
 - A send kind with no `accounts` row is claimed and ends `permanent` with an alert.
 - A cancel over 250 live runs cancels all 250 through `reschedule` on one row; a pass that cancels nothing while live runs remain calls `fail`.
@@ -420,7 +420,7 @@ open waits drain (up to 72 h).
 ## Provenance / Links
 
 - **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
-- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
+- **Current implementation**: a v1 implementation is present in this repository; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T13:51:21Z
 - **Human sign-off**: drmozg@2026-11-28T13:00:29Z
 - **Amendment** (dead `reply_comment` job ends the step `unknown`, run continues; aligns with ADR-0005): signed drmozg@2026-11-28T15:33:27Z

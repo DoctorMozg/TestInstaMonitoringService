@@ -109,14 +109,14 @@ What is given:
 
 | ADR | Decision | Status | Covers | Body hash |
 |---|---|---|---|---|
-| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | 78cd9f068bcd |
-| [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | 80a9bcf807f8 |
-| [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | 04a794135952 |
-| [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | 372906e93e57 |
-| [ADR-0005](../decisions/0005-send-reliability.md) | Send reliability | proposed | Every send writes an attempt row before the call, ambiguous outcomes are resolved per send type (reply read, echo match, or resend), errors map to eight classes, and two per-account token buckets pace sends. | 19ee69ef49e7 |
-| [ADR-0006](../decisions/0006-stack-toolchain.md) | Stack and toolchain | proposed | Node 24.22.3+ type stripping, TS 7 `tsc --noEmit`, Oxlint with tsgolint, Kysely with `.sql` migrations, Fastify 5, Zod 4, Vitest with Testcontainers, Pino and pnpm, with all business time from an injected Clock. | 8a90a26b7707 |
-| [ADR-0007](../decisions/0007-minor-decisions.md) | Minor decisions | proposed | App-generated uuid keys, `text` + `CHECK` enumerations, `timestamptz`, `jsonb` for definitions and payloads, 90-day redaction of collected values, redacted logs, HMAC signature checks, Zod config, health endpoints, step defaults, plain templates, the email validator and gateway-token management auth. | ec070f13d765 |
-| [ADR-0008](../decisions/0008-data-model-and-operations.md) | Data model and operations | proposed | Runs get four statuses with paired end reasons, trigger columns and an end time; accounts, contacts, `inbox_events`, automations and attempts get their keys, columns, `CHECK` lists and indexes; and the operational edges are fixed: `clock/` in the import matrix, `prom-client` pull metrics, non-send retry budgets, no token storage, a leaderless maintenance ticker, the `/v1` management routes, a raw-path step-type read in `onDead`, one ingest statement per webhook request that stores undecodable items instead of failing, the maintenance handlers' module and the `jobs/` operations it calls, `jobs.finished_at`, a per-account subscription-health gauge for active accounts, age gauges exported as timestamps, alerted counters created at 0 at startup, and sampler-alive alerts. | f82407ace143 |
+| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | fbb62ae3ce59 |
+| [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | c620963d7ea0 |
+| [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | cd0d42c75f2b |
+| [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | f5764232924d |
+| [ADR-0005](../decisions/0005-send-reliability.md) | Send reliability | proposed | Every send writes an attempt row before the call, ambiguous outcomes are resolved per send type (reply read, echo match, or resend), errors map to eight classes, and two per-account token buckets pace sends. | d24e93ecc576 |
+| [ADR-0006](../decisions/0006-stack-toolchain.md) | Stack and toolchain | proposed | Node 24.22.3+ type stripping, TS 7 `tsc --noEmit`, Oxlint with tsgolint, Kysely with `.sql` migrations, Fastify 5, Zod 4, Vitest with Testcontainers, Pino and pnpm, with all business time from an injected Clock. | d985894d3138 |
+| [ADR-0007](../decisions/0007-minor-decisions.md) | Minor decisions | proposed | App-generated uuid keys, `text` + `CHECK` enumerations, `timestamptz`, `jsonb` for definitions and payloads, 90-day redaction of collected values, redacted logs, HMAC signature checks, Zod config, health endpoints, step defaults, plain templates, the email validator and gateway-token management auth. | b80d71184e5a |
+| [ADR-0008](../decisions/0008-data-model-and-operations.md) | Data model and operations | proposed | Runs get four statuses with paired end reasons, trigger columns and an end time; accounts, contacts, `inbox_events`, automations and attempts get their keys, columns, `CHECK` lists and indexes; and the operational edges are fixed: `clock/` in the import matrix, `prom-client` pull metrics, non-send retry budgets, no token storage, a leaderless maintenance ticker, the `/v1` management routes, a raw-path step-type read in `onDead`, one ingest statement per webhook request that stores undecodable items instead of failing, the maintenance handlers' module and the `jobs/` operations it calls, `jobs.finished_at`, a per-account subscription-health gauge for active accounts, age gauges exported as timestamps, alerted counters created at 0 at startup, and sampler-alive alerts. | 92ca7d7ab090 |
 
 The status column reflects each ADR’s front matter. Historical sign-offs and later amendment approvals are recorded in each linked decision.
 
@@ -991,8 +991,9 @@ Each line is "situation -> mechanism".
   routes; an operator script that calls `jobs/retryDead` retries it, permanently (ADR-0001, ADR-0008). Dead `subscription_check` rows carry an `account_id` but are also outside the
   routes, because `listDead` excludes them; that is harmless, since they are purged and the next
   bucket checks again (ADR-0001, ADR-0008 row 13).
-- Unknown job kind or `payload_v` during a rolling deploy -> released with `reschedule(+5 min)`;
-  `dead` with `unknown_payload_v` after 24 h (ADR-0001).
+- Unknown job kind or `payload_v` during a rolling deploy -> if not already exhausted, released
+  with `reschedule(+5 min)` and `dead` with `unknown_payload_v` after 24 h; an already exhausted
+  reservation is dead-marked at claim (ADR-0001).
 - A pinned definition fails strict re-parse on an older worker -> rescheduled +5 min with an alert
   under the same 24 h cap; the run is not failed (ADR-0003).
 
@@ -1516,7 +1517,7 @@ state and `POST /account/offboard`, ADR-0005, ADR-0003, ADR-0008 rows 13, 20).
 ## Provenance / Links
 
 - **Historical status (2026-11-28)**: implementation pending — no commit or PR linked yet (not a git repository).
-- **Current implementation**: a v1 implementation exists on the integration branch; see the [README](../../README.md) for deferred features.
+- **Current implementation**: a v1 implementation is present in this repository; see the [README](../../README.md) for deferred features.
 - **Decision recorded**: 2026-11-28T18:35:58Z
 - **Human sign-off**: drmozg@2026-11-28T18:35:20Z
 - **ADRs**: docs/decisions/0001 to 0008, read with all seven earlier signed amendments and the approved 2026-12-01 amendment in force.
