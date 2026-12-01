@@ -25,6 +25,9 @@ import { ReparseFailure, type RoutingDeps } from './comment-routing.ts';
 
 type CollectStep = Extract<StepV1, { type: 'collect_input' }>;
 type WaitContext = { run: RunRecord; step: CollectStep; hasNextStep: boolean };
+class WaitInvariantError extends Error {
+  override name = 'WaitInvariantError';
+}
 const messagePayload = z.object({
   item: z.object({
     message: z
@@ -63,11 +66,9 @@ export async function loadWaitContext(tx: Tx, wait: WaitRecord): Promise<WaitCon
   const definition = upcast(parsed.definition);
   const step = definition.steps[run.cursor];
   if (step === undefined || step.type !== 'collect_input' || step.id !== wait.stepId) {
-    throw new ReparseFailure({
-      automationId: run.automationId,
-      versionId: run.automationVersionId,
-      issuePaths: [`steps.${String(run.cursor)}`],
-    });
+    throw new WaitInvariantError(
+      `loadWaitContext: wait ${wait.id} does not match run ${run.id} at cursor ${String(run.cursor)}`,
+    );
   }
   return { run, step, hasNextStep: run.cursor + 1 < definition.steps.length };
 }

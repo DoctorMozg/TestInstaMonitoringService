@@ -380,6 +380,14 @@ describe('inbound DM routing', () => {
     });
     expect((await metrics.definitionReparseFailuresTotal.get()).values[0]?.value).toBe(before + 1);
   });
+  it('reports a run and wait mismatch as an invariant failure', async () => {
+    await seedWait();
+    await db.sql.updateTable('runs').set({ cursor: 0 }).where('id', '=', runId).execute();
+    const before = (await metrics.definitionReparseFailuresTotal.get()).values[0]?.value ?? 0;
+    await expect(send('buyer@example.com')).rejects.toMatchObject({ name: 'WaitInvariantError' });
+    expect(await withTx(db.db, (tx) => getWait(tx, waitId))).toMatchObject({ status: 'open' });
+    expect((await metrics.definitionReparseFailuresTotal.get()).values[0]?.value ?? 0).toBe(before);
+  });
 
   it('saves a validated email and advances the run', async () => {
     await seedWait();
