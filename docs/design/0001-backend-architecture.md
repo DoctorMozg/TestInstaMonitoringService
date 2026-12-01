@@ -109,7 +109,7 @@ What is given:
 
 | ADR | Decision | Status | Covers | Body hash |
 |---|---|---|---|---|
-| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | f286f8c7dca4 |
+| [ADR-0001](../decisions/0001-execution-substrate.md) | Execution substrate | proposed | Runs, waits, attempts and a hand-written `jobs` queue live in our own Postgres tables, claimed with `FOR UPDATE SKIP LOCKED` under fenced leases, with timeouts as future-dated jobs and every state change committed together with the job that acts on it. | f1a7f4553a4d |
 | [ADR-0002](../decisions/0002-wait-correlation.md) | Wait correlation | proposed | An inbound DM is routed by `(platform, account_id, igsid)`, where the IGSID starts as the alias-resolved comment `from.id` and is rebound from the private reply's `recipient_id`, and a user has at most one open wait while later waits queue FIFO. | 80a9bcf807f8 |
 | [ADR-0003](../decisions/0003-automation-model.md) | Automation model | proposed | An automation is an immutable, versioned linear list of typed steps validated by Zod against trigger, step and validator registries, with runs pinned to a version, a most-specific-then-priority winner per comment, and dedupe by comment and by user per post. | 04a794135952 |
 | [ADR-0004](../decisions/0004-process-topology.md) | Process topology | proposed | One codebase and one Postgres run as two roles, `api` (webhook ingest and management) and `worker` (routing, engine, sends, maintenance), with a fixed import matrix and a connection budget. | 372906e93e57 |
@@ -942,8 +942,9 @@ Each line is "situation -> mechanism".
   one transaction (ADR-0001).
 - Two workers claim one job -> `SKIP LOCKED` plus lease; an expired lease is reclaimed (ADR-0001).
 - A worker stalls past its lease -> fenced writes affect 0 rows and roll back; a heartbeat that
-  returns 0 rows aborts the job and prevents a call not yet started; an in-flight call cannot be
-  retracted. A handler past 5 min is aborted (ADR-0001).
+  returns 0 rows aborts the job. An adapter can still be invoked with an aborted signal; its contract
+  rejects before a not-yet-started write, while an in-flight write cannot be retracted. A handler
+  past 5 min is aborted (ADR-0001).
 - Poison job or crash loop -> committed activations increment `attempts`, so an exhausted job reaches
   `dead`; a send kind's `onDead` settles the step from its latest attempt: `unknown` is treated as delivered and the
   run continues, no attempt or a known failure ends the wait and run `send_failed`, and a
@@ -1442,8 +1443,10 @@ Each ADR records its options and why they lost; they are not repeated here.
   kept as long as any run or version points at schema version 1, which under current retention is
   forever (ADR-0003; see Reversibility). Every later `schemaVersion` keeps `steps[].type` at the
   same path, because `onDead` reads it raw (ADR-0008 row 15).
-- **Rollout and compatibility**: expand-then-contract migrations, `payload_v` write-old read-both,
-  worker-before-api deploys (ADR-0001, ADR-0003, ADR-0004).
+- **Rollout and compatibility**: ordinary releases use expand-then-contract migrations, `payload_v`
+  write-old read-both and worker-before-api deploys. The reservation/activation and cancellation-fence
+  migration is an exception: stop and coordinate workers and producers as described in Deployment
+  and operations (ADR-0001, ADR-0003, ADR-0004, ADR-0008 row 7).
 - **Toolchain prerequisites**: Node must be upgraded to 24.22.3 or later before scaffolding (G18,
   ADR-0006); enforcement depends on `git init`, pre-commit 4.4+ and CI existing (ADR-0006). Metrics
   add one runtime dependency, `prom-client`, and two operational components, a Prometheus-compatible
