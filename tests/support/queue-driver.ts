@@ -6,7 +6,6 @@ import { claim } from '#jobs/claim';
 import type { OnDeadRegistry } from '#jobs/dead';
 import { KIND_SPECS, type JobKind } from '#jobs/kinds';
 import type { ClaimedJob } from '#jobs/port';
-import { reschedule } from '#jobs/results';
 import type { JobHandler } from '#jobs/runner';
 
 export interface ClaimedSummary {
@@ -82,21 +81,34 @@ export function createQueueDriver(deps: {
   }
 
   async function runKind(kind: JobKind): Promise<number> {
-    const held: ClaimedJob[] = [];
     let count = 0;
-    try {
-      for (let i = 0; i < 1000; i++) {
-        const job = await next();
-        if (job === undefined) break;
-        if (job.kind === kind) {
-          await run(job);
-          count++;
-        } else held.push(job);
-      }
-    } finally {
-      for (const job of held) await withTx(db, (tx) => reschedule(tx, job, job.runAt));
+    for (let i = 0; i < 1000; i++) {
+      // Callers must not insert other job kinds during this scan and claim.
+      // Lock existing other kinds so claim cannot mutate their lease or failure state.
+      const job = await sqlOf(db)
+        .transaction()
+        .execute(async (tx) => {
+          await tx
+            .selectFrom('jobs')
+            .select('id')
+            .where('kind', '!=', kind)
+            .forUpdate()
+            .skipLocked()
+            .execute();
+          const [claimed] = await claim(db, { now: clock.now(), limit: 1, leaseMs, log, hooks });
+          if (claimed !== undefined && claimed.kind !== kind) {
+            throw new Error(
+              `runKind: concurrent non-target job ${claimed.kind} appeared during claim`,
+            );
+          }
+          return claimed;
+        });
+      if (job === undefined) break;
+      await run(job);
+      count++;
     }
     return count;
   }
+
   return { drain, runKind };
 }

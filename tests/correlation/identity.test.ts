@@ -68,6 +68,12 @@ describe('identity correlation', () => {
     const waits = await database.sql.selectFrom('waits').selectAll().execute();
     expect(waits.map((w) => w.status).sort()).toEqual(['open', 'queued']);
     expect(waits.map((w) => w.contact_igsid)).toEqual(['bound', 'bound']);
+    const secondRun = await database.sql
+      .selectFrom('runs')
+      .selectAll()
+      .where('trigger_comment_id', '=', 'second')
+      .executeTakeFirstOrThrow();
+    expect(waits.find((w) => w.run_id === secondRun.id)?.status).toBe('queued');
     expect(await database.sql.selectFrom('contact_aliases').selectAll().execute()).toHaveLength(1);
   });
 
@@ -90,6 +96,24 @@ describe('identity correlation', () => {
       .executeTakeFirstOrThrow();
     expect(provisional.status).toBe('open');
     expect(provisional.prompt_sent_at).not.toBeNull();
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('status')
+          .where('contact_igsid', '=', 'bound')
+          .executeTakeFirstOrThrow()
+      ).status,
+    ).toBe('open');
+    const timeout = await database.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('dedupe_key', '=', `timeout:${provisional.id}`)
+      .executeTakeFirstOrThrow();
+    expect(timeout.kind).toBe('wait_timeout');
+    expect(timeout.run_at.getTime()).toBe(
+      provisional.prompt_sent_at!.getTime() + 24 * 60 * 60 * 1000,
+    );
     expect(
       await database.sql
         .selectFrom('contact_aliases')
@@ -181,6 +205,7 @@ describe('identity correlation', () => {
     await h.comment('first', 'provisional', 'post1');
     await h.driver.runKind('process_inbox');
     await h.driver.runKind('execute_step');
+    let queuedIds: string[] = [];
     const sending = h.driver.runKind('send_prompt');
     try {
       await startedPromise;
@@ -195,6 +220,10 @@ describe('identity correlation', () => {
         .where('contact_igsid', '=', 'provisional')
         .execute();
       expect(provisional.filter((w) => w.status === 'queued')).toHaveLength(3);
+      queuedIds = provisional
+        .filter((w) => w.status === 'queued')
+        .map((w) => w.id)
+        .sort();
       expect(provisional.filter((w) => w.end_reason === 'queue_full')).toHaveLength(1);
     } finally {
       release();
@@ -205,17 +234,36 @@ describe('identity correlation', () => {
       .selectAll()
       .where('contact_igsid', '=', 'bound')
       .execute();
-    expect(rebound.filter((w) => w.status === 'queued')).toHaveLength(3);
+    expect(
+      rebound
+        .filter((w) => w.status === 'queued')
+        .map((w) => w.id)
+        .sort(),
+    ).toEqual(queuedIds);
+    await h.comment('sixth', 'provisional', 'post6');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    const overflowRun = await database.sql
+      .selectFrom('runs')
+      .selectAll()
+      .where('trigger_comment_id', '=', 'sixth')
+      .executeTakeFirstOrThrow();
+    const overflow = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('run_id', '=', overflowRun.id)
+      .executeTakeFirstOrThrow();
+    expect(overflow.status).toBe('expired');
+    expect(overflow.end_reason).toBe('queue_full');
     await h.dm('answer', 'bound', 'first@example.com');
     await h.driver.drain();
-    expect(
-      await database.sql
-        .selectFrom('waits')
-        .selectAll()
-        .where('contact_igsid', '=', 'bound')
-        .where('status', '=', 'open')
-        .execute(),
-    ).toHaveLength(1);
+    const promoted = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('contact_igsid', '=', 'bound')
+      .where('status', '=', 'open')
+      .executeTakeFirstOrThrow();
+    expect(queuedIds).toContain(promoted.id);
     expect(
       await database.sql
         .selectFrom('waits')
@@ -257,27 +305,33 @@ describe('identity correlation', () => {
     await h.comment('first', 'provisional', 'post1');
     await h.driver.runKind('process_inbox');
     await h.driver.runKind('execute_step');
+    let secondRunId = '';
     const sending = h.driver.runKind('send_prompt');
     try {
       await startedPromise;
       await h.comment('second', 'provisional', 'post2');
       await h.driver.runKind('process_inbox');
       expect(await database.sql.selectFrom('runs').selectAll().execute()).toHaveLength(2);
+      secondRunId = (
+        await database.sql
+          .selectFrom('runs')
+          .select('id')
+          .where('trigger_comment_id', '=', 'second')
+          .executeTakeFirstOrThrow()
+      ).id;
       expect(await database.sql.selectFrom('waits').selectAll().execute()).toHaveLength(1);
     } finally {
       release();
     }
     await sending;
     await h.driver.drain();
-    expect(
-      (
-        await database.sql
-          .selectFrom('waits')
-          .selectAll()
-          .where('status', '=', 'queued')
-          .executeTakeFirstOrThrow()
-      ).contact_igsid,
-    ).toBe('bound');
+    const secondWait = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('status', '=', 'queued')
+      .executeTakeFirstOrThrow();
+    expect(secondWait.run_id).toBe(secondRunId);
+    expect(secondWait.contact_igsid).toBe('bound');
     await h.dm('first-answer', 'bound', 'first@example.com');
     await h.driver.drain();
     h.clock.advance(30_000);
@@ -287,6 +341,18 @@ describe('identity correlation', () => {
     const sends = h.fake.calls.filter((c) => c.method === 'sendMessage');
     expect(sends).toHaveLength(2);
     expect(sends.every((c) => c.input.recipientIgsid === 'bound')).toBe(true);
+    expect(
+      sends.find((c) => c.input.text.includes('second@example.com'))?.input.recipientIgsid,
+    ).toBe('bound');
+    expect(
+      (
+        await database.sql
+          .selectFrom('runs')
+          .select('context')
+          .where('id', '=', secondRunId)
+          .executeTakeFirstOrThrow()
+      ).context,
+    ).toEqual({ email: 'second@example.com' });
   });
 
   it('a fast reply racing the rebind (barrier between the DM insert and the re-route scan) is matched, not stranded; a replay with one valid DM sends no retry prompt', async () => {
@@ -324,24 +390,23 @@ describe('identity correlation', () => {
       if (pid === undefined) throw new Error('missing lock holder pid');
       await holder.query("SELECT id FROM inbox_events WHERE external_id = 'race' FOR UPDATE");
       incoming = h.driver.runKind('process_inbox');
-      let blocked = false;
+      let inboundPid: number | undefined;
       for (let i = 0; i < 200; i++) {
-        const waiting = await database.pool.query<{ found: boolean }>(
-          'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS found',
+        const waiting = await database.pool.query<{ pid: number }>(
+          'SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
           [pid],
         );
-        if (waiting.rows[0]?.found) {
-          blocked = true;
-          break;
-        }
+        inboundPid = waiting.rows[0]?.pid;
+        if (inboundPid !== undefined) break;
         await new Promise<void>((resolve) => setTimeout(resolve, 10));
       }
-      expect(blocked).toBe(true);
+      expect(inboundPid).toBeDefined();
       releaseSend();
       let rebinding = false;
       for (let i = 0; i < 200; i++) {
         const waiting = await database.pool.query<{ found: boolean }>(
-          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory' AND query LIKE '%pg_advisory_xact_lock%') AS found",
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory' AND $1 = ANY(pg_blocking_pids(pid))) AS found",
+          [inboundPid],
         );
         if (waiting.rows[0]?.found) {
           rebinding = true;
@@ -410,6 +475,7 @@ describe('identity correlation', () => {
     await replayCase.driver.runKind('process_inbox');
     await replayCase.driver.runKind('execute_step');
     await replayCase.dm('bad', 'bound', 'not-an-email');
+    replayCase.clock.advance(1);
     await replayCase.dm('good', 'bound', 'valid@example.com');
     await replayCase.driver.runKind('process_inbox');
     replayCase.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
@@ -431,5 +497,14 @@ describe('identity correlation', () => {
         .where('kind', '=', 'send_retry_prompt')
         .execute(),
     ).toHaveLength(0);
+    expect(
+      (
+        await database.sql
+          .selectFrom('inbox_events')
+          .select('routing_outcome')
+          .where('external_id', '=', 'bad')
+          .executeTakeFirstOrThrow()
+      ).routing_outcome,
+    ).toBe('invalid');
   });
 });

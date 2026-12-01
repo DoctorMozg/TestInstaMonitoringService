@@ -120,6 +120,14 @@ describe('prompt failures', () => {
         .where('external_id', '=', 'unmatched')
         .execute(),
     ).toHaveLength(1);
+    const survivor = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .where('external_id', '=', 'unmatched')
+      .executeTakeFirstOrThrow();
+    expect(survivor.routing_outcome).toBe('unmatched');
+    expect(JSON.stringify(survivor.payload)).toContain('private@example.com');
+    expect(survivor.redacted_at).toBeNull();
     h.clock.advance(60 * day);
     await withTx(database.db, (tx) =>
       redactUnmatched(tx, {
@@ -152,6 +160,11 @@ describe('prompt failures', () => {
       .selectAll()
       .where('status', '=', 'open')
       .executeTakeFirstOrThrow();
+    const queued = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('status', '=', 'queued')
+      .executeTakeFirstOrThrow();
     const prompt = await database.sql
       .selectFrom('jobs')
       .selectAll()
@@ -181,14 +194,21 @@ describe('prompt failures', () => {
         .executeTakeFirstOrThrow(),
     ).toEqual({ status: 'expired', end_reason: 'send_failed' });
     expect(
+      await database.sql
+        .selectFrom('runs')
+        .select(['status', 'end_reason'])
+        .where('id', '=', first.run_id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'failed', end_reason: 'send_failed' });
+    expect(
       (
         await database.sql
-          .selectFrom('runs')
+          .selectFrom('waits')
           .select('status')
-          .where('id', '=', first.run_id)
+          .where('id', '=', queued.id)
           .executeTakeFirstOrThrow()
       ).status,
-    ).toBe('failed');
+    ).toBe('open');
     expect(
       await database.sql.selectFrom('waits').selectAll().where('status', '=', 'open').execute(),
     ).toHaveLength(1);
@@ -211,8 +231,37 @@ describe('prompt failures', () => {
         .where('end_reason', '=', 'queue_full')
         .execute(),
     ).toHaveLength(1);
+    const queued = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('status', '=', 'queued')
+      .execute();
     h.clock.advance(7 * 24 * 60 * 60 * 1000 + 1);
     await h.driver.drain();
+    const expired = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where(
+        'id',
+        'in',
+        queued.map((w) => w.id),
+      )
+      .execute();
+    expect(expired.map((w) => [w.status, w.end_reason])).toEqual(
+      queued.map(() => ['expired', 'window_guard']),
+    );
+    const runs = await database.sql
+      .selectFrom('runs')
+      .selectAll()
+      .where(
+        'id',
+        'in',
+        queued.map((w) => w.run_id),
+      )
+      .execute();
+    expect(runs.map((r) => [r.status, r.end_reason])).toEqual(
+      queued.map(() => ['ended', 'window_guard']),
+    );
     expect(
       await database.sql.selectFrom('waits').selectAll().where('status', '=', 'queued').execute(),
     ).toHaveLength(0);
@@ -232,9 +281,21 @@ describe('prompt failures', () => {
     await h.driver.drain();
     const wait = await database.sql.selectFrom('waits').selectAll().executeTakeFirstOrThrow();
     expect(wait.status).toBe('open');
-    await h.dm('mid', 'person', 'test@example.com');
-    await h.dm('mid', 'person', 'test@example.com');
+    expect(await h.dm('mid', 'person', 'test@example.com')).toBe(1);
+    expect(await h.dm('mid', 'person', 'test@example.com')).toBe(0);
     await h.driver.drain();
+    const waitBeforeEdit = await database.sql.selectFrom('waits').selectAll().execute();
+    const runsBeforeEdit = await database.sql.selectFrom('runs').selectAll().execute();
+    const executionsBeforeEdit = await database.sql
+      .selectFrom('step_executions')
+      .selectAll()
+      .orderBy('id')
+      .execute();
+    const unmatchedBeforeEdit = await database.sql
+      .selectFrom('inbox_events')
+      .selectAll()
+      .where('routing_outcome', '=', 'unmatched')
+      .execute();
     await h.post(
       batchWebhook([
         {
@@ -252,6 +313,18 @@ describe('prompt failures', () => {
       ]),
     );
     await h.driver.drain();
+    expect(await database.sql.selectFrom('waits').selectAll().execute()).toEqual(waitBeforeEdit);
+    expect(await database.sql.selectFrom('runs').selectAll().execute()).toEqual(runsBeforeEdit);
+    expect(
+      await database.sql.selectFrom('step_executions').selectAll().orderBy('id').execute(),
+    ).toEqual(executionsBeforeEdit);
+    expect(
+      await database.sql
+        .selectFrom('inbox_events')
+        .selectAll()
+        .where('routing_outcome', '=', 'unmatched')
+        .execute(),
+    ).toEqual(unmatchedBeforeEdit);
     const rows = await database.sql
       .selectFrom('inbox_events')
       .selectAll()

@@ -29,6 +29,8 @@ describe('wait correlation', () => {
     await h.driver.drain();
     const waits = await database.sql.selectFrom('waits').selectAll().orderBy('queued_at').execute();
     expect(waits.map((w) => w.status).sort()).toEqual(['open', 'queued']);
+    const queued = waits.find((w) => w.status === 'queued');
+    expect(queued).toBeDefined();
     expect(h.fake.calls.filter((c) => c.method === 'sendPrivateReply')).toHaveLength(1);
     await h.dm('answer', 'person', 'first@example.com');
     await h.driver.drain();
@@ -42,6 +44,8 @@ describe('wait correlation', () => {
       .selectAll()
       .where('dedupe_key', '=', `prompt:${promoted.id}`)
       .executeTakeFirstOrThrow();
+    expect(promoted.id).toBe(queued?.id);
+    expect(prompt.kind).toBe('send_prompt');
     expect(prompt.run_at.getTime()).toBe(h.clock.now().getTime() + 30_000);
     expect(h.fake.calls.filter((c) => c.method === 'sendPrivateReply')).toHaveLength(1);
     h.clock.advance(29_999);
@@ -84,6 +88,11 @@ describe('wait correlation', () => {
     await h.driver.drain();
     await h.comment('second', 'person', '17900000000000001');
     await h.driver.drain();
+    const queued = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('status', '=', 'queued')
+      .executeTakeFirstOrThrow();
     await h.dm('first-answer', 'person', 'first@example.com');
     await h.driver.drain();
     h.clock.advance(6_000);
@@ -100,8 +109,35 @@ describe('wait correlation', () => {
     ).toBe('unmatched');
     h.clock.advance(24_000);
     await h.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('status')
+          .where('id', '=', queued.id)
+          .executeTakeFirstOrThrow()
+      ).status,
+    ).toBe('open');
     await h.dm('after', 'person', 'second@example.com');
     await h.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('status')
+          .where('id', '=', queued.id)
+          .executeTakeFirstOrThrow()
+      ).status,
+    ).toBe('satisfied');
+    expect(
+      (
+        await database.sql
+          .selectFrom('runs')
+          .select('context')
+          .where('id', '=', queued.run_id)
+          .executeTakeFirstOrThrow()
+      ).context,
+    ).toEqual({ email: 'second@example.com' });
     expect(
       (
         await database.sql
@@ -121,53 +157,53 @@ describe('wait correlation', () => {
   });
 
   it('reply and timeout racing leave exactly one terminal state', async () => {
-    let armed = false;
-    let arrivals = 0;
-    let bothStarted: () => void = () => {};
-    let release: () => void = () => {};
-    const ready = new Promise<void>((resolve) => {
-      bothStarted = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const h = createCorrelationHarness(database, undefined, (handlers) => ({
-      ...handlers,
-      process_inbox: async (ctx) => {
-        if (armed) {
-          arrivals++;
-          if (arrivals === 2) bothStarted();
-          await gate;
-        }
-        const handler = handlers.process_inbox;
-        if (handler === undefined) throw new Error('missing inbox handler');
-        await handler(ctx);
-      },
-      wait_timeout: async (ctx) => {
-        if (armed) {
-          arrivals++;
-          if (arrivals === 2) bothStarted();
-          await gate;
-        }
-        const handler = handlers.wait_timeout;
-        if (handler === undefined) throw new Error('missing timeout handler');
-        await handler(ctx);
-      },
-    }));
+    const h = createCorrelationHarness(database);
     await h.seed();
     await h.comment('comment');
     await h.driver.drain();
     h.clock.advance(24 * 60 * 60 * 1000);
     await h.dm('race', 'person', 'race@example.com');
-    armed = true;
-    const racing = Promise.all([h.driver.drain({ maxJobs: 1 }), h.driver.drain({ maxJobs: 1 })]);
+    const holder = await database.pool.connect();
+    let racing: Promise<unknown> | undefined;
     try {
-      await ready;
+      await holder.query('BEGIN');
+      const pid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      if (pid === undefined) throw new Error('missing lock holder pid');
+      await holder.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('instagram:account:person', 0))",
+      );
+      racing = Promise.all([h.driver.drain({ maxJobs: 1 }), h.driver.drain({ maxJobs: 1 })]);
+      let blocked = 0;
+      for (let i = 0; i < 200; i++) {
+        const result = await database.pool.query<{ count: string }>(
+          'SELECT count(*) AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
+          [pid],
+        );
+        blocked = Number(result.rows[0]?.count ?? 0);
+        if (blocked >= 2) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBeGreaterThanOrEqual(2);
+      expect(
+        (await database.sql.selectFrom('waits').select('status').executeTakeFirstOrThrow()).status,
+      ).toBe('open');
+      expect(
+        (
+          await database.sql
+            .selectFrom('inbox_events')
+            .select('routing_outcome')
+            .where('external_id', '=', 'race')
+            .executeTakeFirstOrThrow()
+        ).routing_outcome,
+      ).toBeNull();
+      await holder.query('COMMIT');
+      await racing;
     } finally {
-      release();
+      await holder.query('ROLLBACK');
+      holder.release();
+      if (racing !== undefined) await racing;
     }
-    await racing;
-    armed = false;
     await h.driver.drain();
     const waits = await database.sql.selectFrom('waits').selectAll().execute();
     expect(waits).toHaveLength(1);
@@ -296,6 +332,14 @@ describe('wait correlation', () => {
       .executeTakeFirstOrThrow();
     expect(afterRetry.timeout_at?.getTime()).toBe(first.timeout_at?.getTime());
     expect(
+      await database.sql
+        .selectFrom('jobs')
+        .selectAll()
+        .where('kind', '=', 'wait_timeout')
+        .where('dedupe_key', '=', `timeout:${first.id}`)
+        .execute(),
+    ).toHaveLength(1);
+    expect(
       (await database.sql.selectFrom('runs').select('cursor').executeTakeFirstOrThrow()).cursor,
     ).toBe(0);
     await h.dm('valid', 'person', 'personal@example.com');
@@ -351,6 +395,32 @@ describe('wait correlation', () => {
       .selectAll()
       .where('id', '=', open.run_id)
       .executeTakeFirstOrThrow();
+    const queued = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('status', '=', 'queued')
+      .execute();
+    const queuedRuns = await database.sql
+      .selectFrom('runs')
+      .selectAll()
+      .where(
+        'id',
+        'in',
+        queued.map((w) => w.run_id),
+      )
+      .execute();
+    const cancelledQueued = queued.find((w) =>
+      queuedRuns.some(
+        (r) => r.id === w.run_id && r.automation_version_id === run.automation_version_id,
+      ),
+    );
+    const liveQueued = queued.find((w) =>
+      queuedRuns.some(
+        (r) => r.id === w.run_id && r.automation_version_id !== run.automation_version_id,
+      ),
+    );
+    expect(cancelledQueued).toBeDefined();
+    expect(liveQueued).toBeDefined();
     const requestId = randomUUID();
     await withTx(database.db, (tx) =>
       enqueue(tx, {
@@ -384,6 +454,14 @@ describe('wait correlation', () => {
       .selectAll()
       .where('id', '=', next.run_id)
       .executeTakeFirstOrThrow();
+    expect(next.id).toBe(liveQueued?.id);
+    expect(
+      await database.sql
+        .selectFrom('waits')
+        .select(['status', 'end_reason'])
+        .where('id', '=', cancelledQueued!.id)
+        .executeTakeFirstOrThrow(),
+    ).toEqual({ status: 'cancelled', end_reason: 'cancelled' });
     expect(nextRun.automation_version_id).not.toBe(run.automation_version_id);
     expect(nextRun.status).toBe('active');
   });
