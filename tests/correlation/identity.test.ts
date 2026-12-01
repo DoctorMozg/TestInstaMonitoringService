@@ -1,0 +1,435 @@
+import { randomUUID } from 'node:crypto';
+import { insertAlias } from '#db/contacts';
+import { withTx } from '#db/connection';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { metrics } from '#shared/metrics';
+import { success } from '#platform/fake/scenarios';
+import { createCorrelationHarness } from './harness.ts';
+import { startTestDatabase, type TestDatabase } from '../support/postgres.ts';
+
+let database: TestDatabase;
+beforeAll(async () => {
+  database = await startTestDatabase();
+});
+afterAll(async () => {
+  await database?.stop();
+});
+beforeEach(async () => {
+  await database.reset();
+});
+
+describe('identity correlation', () => {
+  it('`recipient_id != from.id`: wait rebinds, alias written, an earlier `unmatched` DM is re-routed', async () => {
+    const h = createCorrelationHarness(database);
+    await h.seed();
+    await h.comment('comment', 'provisional');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    await h.dm('early', 'bound', 'test@example.com');
+    await h.driver.runKind('process_inbox');
+    expect(
+      (
+        await database.sql
+          .selectFrom('inbox_events')
+          .select('routing_outcome')
+          .where('external_id', '=', 'early')
+          .executeTakeFirstOrThrow()
+      ).routing_outcome,
+    ).toBe('unmatched');
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await h.driver.runKind('send_prompt');
+    const wait = await database.sql.selectFrom('waits').selectAll().executeTakeFirstOrThrow();
+    expect(wait.contact_igsid).toBe('bound');
+    expect(
+      await database.sql.selectFrom('contact_aliases').selectAll().executeTakeFirstOrThrow(),
+    ).toMatchObject({ comment_author_id: 'provisional', igsid: 'bound' });
+    await h.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('inbox_events')
+          .select('routing_outcome')
+          .where('external_id', '=', 'early')
+          .executeTakeFirstOrThrow()
+      ).routing_outcome,
+    ).toBe('answered');
+    expect(
+      (await database.sql.selectFrom('waits').selectAll().executeTakeFirstOrThrow()).status,
+    ).toBe('satisfied');
+  });
+  it('IDs differ, second comment from the same user after the rebind: resolves via alias, is queued, no second open wait, no unique-index violation in the result transaction', async () => {
+    const h = createCorrelationHarness(database);
+    await h.seed();
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await h.comment('first', 'provisional', 'post1');
+    await h.driver.drain();
+    await h.comment('second', 'provisional', 'post2');
+    await h.driver.drain();
+    const waits = await database.sql.selectFrom('waits').selectAll().execute();
+    expect(waits.map((w) => w.status).sort()).toEqual(['open', 'queued']);
+    expect(waits.map((w) => w.contact_igsid)).toEqual(['bound', 'bound']);
+    expect(await database.sql.selectFrom('contact_aliases').selectAll().execute()).toHaveLength(1);
+  });
+
+  it('rebind target key already holds an `open` wait: no alias, no re-key; `prompt_sent_at` set, `wait_timeout` enqueued, the wait times out on its old key, alert fires', async () => {
+    const h = createCorrelationHarness(database);
+    await h.seed();
+    await h.comment('first', 'bound', 'post1');
+    await h.driver.drain();
+    const before =
+      (await metrics.waitUnboundTotal.get()).values.find(
+        (v) => v.labels.cause === 'rebind_conflict',
+      )?.value ?? 0;
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await h.comment('second', 'provisional', 'post2');
+    await h.driver.drain();
+    const provisional = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('contact_igsid', '=', 'provisional')
+      .executeTakeFirstOrThrow();
+    expect(provisional.status).toBe('open');
+    expect(provisional.prompt_sent_at).not.toBeNull();
+    expect(
+      await database.sql
+        .selectFrom('contact_aliases')
+        .selectAll()
+        .where('comment_author_id', '=', 'provisional')
+        .execute(),
+    ).toHaveLength(0);
+    expect(
+      await database.sql
+        .selectFrom('jobs')
+        .selectAll()
+        .where('dedupe_key', '=', `timeout:${provisional.id}`)
+        .execute(),
+    ).toHaveLength(1);
+    expect(
+      (await metrics.waitUnboundTotal.get()).values.find(
+        (v) => v.labels.cause === 'rebind_conflict',
+      )?.value,
+    ).toBe(before + 1);
+    h.clock.advance(24 * 60 * 60 * 1000);
+    await h.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .select('status')
+          .where('id', '=', provisional.id)
+          .executeTakeFirstOrThrow()
+      ).status,
+    ).toBe('timed_out');
+  });
+
+  it('alias insert hits a stored different `igsid`: stored one kept, `wait_unbound` counted, no error raised in the result transaction', async () => {
+    const h = createCorrelationHarness(database);
+    await h.seed();
+    await h.comment('comment', 'provisional');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    await withTx(database.db, (tx) =>
+      insertAlias(tx, {
+        id: randomUUID(),
+        platform: 'instagram',
+        accountId: 'account',
+        commentAuthorId: 'provisional',
+        igsid: 'stored',
+      }),
+    );
+    const before =
+      (await metrics.waitUnboundTotal.get()).values.find(
+        (v) => v.labels.cause === 'rebind_conflict',
+      )?.value ?? 0;
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await h.driver.drain();
+    expect(
+      (await database.sql.selectFrom('contact_aliases').selectAll().executeTakeFirstOrThrow())
+        .igsid,
+    ).toBe('stored');
+    expect(
+      (await metrics.waitUnboundTotal.get()).values.find(
+        (v) => v.labels.cause === 'rebind_conflict',
+      )?.value,
+    ).toBe(before + 1);
+    expect(
+      (await database.sql.selectFrom('waits').select('prompt_sent_at').executeTakeFirstOrThrow())
+        .prompt_sent_at,
+    ).not.toBeNull();
+  });
+
+  it('IDs differ and a second comment arrives before the first send returns: its wait is `queued` on the provisional key, is re-keyed by the rebind, counts toward the queue cap, and is promoted when the first wait closes', async () => {
+    let started: () => void = () => {};
+    let release: () => void = () => {};
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = createCorrelationHarness(database, (gateway) => ({
+      ...gateway,
+      sendPrivateReply: async (input, signal) => {
+        const result = await gateway.sendPrivateReply(input, signal);
+        started();
+        await gate;
+        return result;
+      },
+    }));
+    await h.seed();
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await h.comment('first', 'provisional', 'post1');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    const sending = h.driver.runKind('send_prompt');
+    try {
+      await startedPromise;
+      for (let i = 2; i <= 5; i++) {
+        await h.comment(`comment${i}`, 'provisional', `post${i}`);
+        await h.driver.runKind('process_inbox');
+        await h.driver.runKind('execute_step');
+      }
+      const provisional = await database.sql
+        .selectFrom('waits')
+        .selectAll()
+        .where('contact_igsid', '=', 'provisional')
+        .execute();
+      expect(provisional.filter((w) => w.status === 'queued')).toHaveLength(3);
+      expect(provisional.filter((w) => w.end_reason === 'queue_full')).toHaveLength(1);
+    } finally {
+      release();
+    }
+    await sending;
+    const rebound = await database.sql
+      .selectFrom('waits')
+      .selectAll()
+      .where('contact_igsid', '=', 'bound')
+      .execute();
+    expect(rebound.filter((w) => w.status === 'queued')).toHaveLength(3);
+    await h.dm('answer', 'bound', 'first@example.com');
+    await h.driver.drain();
+    expect(
+      await database.sql
+        .selectFrom('waits')
+        .selectAll()
+        .where('contact_igsid', '=', 'bound')
+        .where('status', '=', 'open')
+        .execute(),
+    ).toHaveLength(1);
+    expect(
+      await database.sql
+        .selectFrom('waits')
+        .selectAll()
+        .where('contact_igsid', '=', 'bound')
+        .where('status', '=', 'queued')
+        .execute(),
+    ).toHaveLength(2);
+  });
+
+  it('a run created before the rebind, whose wait opens after it, sends its later `send_message` to the bound IGSID', async () => {
+    let started: () => void = () => {};
+    let release: () => void = () => {};
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let blocked = false;
+    const h = createCorrelationHarness(database, (gateway) => ({
+      ...gateway,
+      sendPrivateReply: async (input, signal) => {
+        const result = await gateway.sendPrivateReply(input, signal);
+        if (!blocked) {
+          blocked = true;
+          started();
+          await gate;
+        }
+        return result;
+      },
+    }));
+    await h.seed();
+    h.fake.script(
+      'sendPrivateReply',
+      success({ recipientId: 'bound' }),
+      success({ recipientId: 'bound' }),
+    );
+    await h.comment('first', 'provisional', 'post1');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    const sending = h.driver.runKind('send_prompt');
+    try {
+      await startedPromise;
+      await h.comment('second', 'provisional', 'post2');
+      await h.driver.runKind('process_inbox');
+      expect(await database.sql.selectFrom('runs').selectAll().execute()).toHaveLength(2);
+      expect(await database.sql.selectFrom('waits').selectAll().execute()).toHaveLength(1);
+    } finally {
+      release();
+    }
+    await sending;
+    await h.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('waits')
+          .selectAll()
+          .where('status', '=', 'queued')
+          .executeTakeFirstOrThrow()
+      ).contact_igsid,
+    ).toBe('bound');
+    await h.dm('first-answer', 'bound', 'first@example.com');
+    await h.driver.drain();
+    h.clock.advance(30_000);
+    await h.driver.drain();
+    await h.dm('second-answer', 'bound', 'second@example.com');
+    await h.driver.drain();
+    const sends = h.fake.calls.filter((c) => c.method === 'sendMessage');
+    expect(sends).toHaveLength(2);
+    expect(sends.every((c) => c.input.recipientIgsid === 'bound')).toBe(true);
+  });
+
+  it('a fast reply racing the rebind (barrier between the DM insert and the re-route scan) is matched, not stranded; a replay with one valid DM sends no retry prompt', async () => {
+    let sendStarted: () => void = () => {};
+    let releaseSend: () => void = () => {};
+    const sendReady = new Promise<void>((resolve) => {
+      sendStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    const h = createCorrelationHarness(database, (gateway) => ({
+      ...gateway,
+      sendPrivateReply: async (input, signal) => {
+        const result = await gateway.sendPrivateReply(input, signal);
+        sendStarted();
+        await gate;
+        return result;
+      },
+    }));
+    await h.seed();
+    await h.comment('comment', 'provisional');
+    await h.driver.runKind('process_inbox');
+    await h.driver.runKind('execute_step');
+    h.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    const sending = h.driver.runKind('send_prompt');
+    await sendReady;
+    await h.dm('race', 'bound', 'race@example.com');
+    const holder = await database.pool.connect();
+    let incoming: Promise<number> | undefined;
+    try {
+      await holder.query('BEGIN');
+      const pid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      if (pid === undefined) throw new Error('missing lock holder pid');
+      await holder.query("SELECT id FROM inbox_events WHERE external_id = 'race' FOR UPDATE");
+      incoming = h.driver.runKind('process_inbox');
+      let blocked = false;
+      for (let i = 0; i < 200; i++) {
+        const waiting = await database.pool.query<{ found: boolean }>(
+          'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS found',
+          [pid],
+        );
+        if (waiting.rows[0]?.found) {
+          blocked = true;
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+      releaseSend();
+      let rebinding = false;
+      for (let i = 0; i < 200; i++) {
+        const waiting = await database.pool.query<{ found: boolean }>(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory' AND query LIKE '%pg_advisory_xact_lock%') AS found",
+        );
+        if (waiting.rows[0]?.found) {
+          rebinding = true;
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      expect(rebinding).toBe(true);
+      expect(
+        (
+          await holder.query<{ routing_outcome: string | null }>(
+            "SELECT routing_outcome FROM inbox_events WHERE external_id = 'race'",
+          )
+        ).rows[0]?.routing_outcome,
+      ).toBeNull();
+      expect(await database.sql.selectFrom('contact_aliases').selectAll().execute()).toHaveLength(
+        0,
+      );
+      await holder.query('COMMIT');
+      await incoming;
+      expect(
+        (
+          await database.sql
+            .selectFrom('inbox_events')
+            .select('routing_outcome')
+            .where('external_id', '=', 'race')
+            .executeTakeFirstOrThrow()
+        ).routing_outcome,
+      ).toBe('unmatched');
+      await sending;
+    } finally {
+      releaseSend();
+      await holder.query('ROLLBACK');
+      holder.release();
+      if (incoming !== undefined) await incoming;
+    }
+    const reroute = await database.sql
+      .selectFrom('jobs')
+      .selectAll()
+      .where('kind', '=', 'reroute_unmatched')
+      .executeTakeFirstOrThrow();
+    expect(reroute.status).toBe('queued');
+    expect(await h.driver.runKind('reroute_unmatched')).toBe(1);
+    expect(
+      (
+        await database.sql
+          .selectFrom('jobs')
+          .select('status')
+          .where('id', '=', reroute.id)
+          .executeTakeFirstOrThrow()
+      ).status,
+    ).toBe('done');
+    expect(
+      (
+        await database.sql
+          .selectFrom('inbox_events')
+          .select('routing_outcome')
+          .where('external_id', '=', 'race')
+          .executeTakeFirstOrThrow()
+      ).routing_outcome,
+    ).toBe('answered');
+    await database.reset();
+    const replayCase = createCorrelationHarness(database);
+    await replayCase.seed();
+    await replayCase.comment('comment', 'provisional');
+    await replayCase.driver.runKind('process_inbox');
+    await replayCase.driver.runKind('execute_step');
+    await replayCase.dm('bad', 'bound', 'not-an-email');
+    await replayCase.dm('good', 'bound', 'valid@example.com');
+    await replayCase.driver.runKind('process_inbox');
+    replayCase.fake.script('sendPrivateReply', success({ recipientId: 'bound' }));
+    await replayCase.driver.runKind('send_prompt');
+    await replayCase.driver.drain();
+    expect(
+      (
+        await database.sql
+          .selectFrom('inbox_events')
+          .select('routing_outcome')
+          .where('external_id', '=', 'good')
+          .executeTakeFirstOrThrow()
+      ).routing_outcome,
+    ).toBe('answered');
+    expect(
+      await database.sql
+        .selectFrom('jobs')
+        .selectAll()
+        .where('kind', '=', 'send_retry_prompt')
+        .execute(),
+    ).toHaveLength(0);
+  });
+});
