@@ -160,7 +160,10 @@ async function settleStep(
       now,
     });
   }
-  if (unknown || type === 'reply_comment') {
+  if (
+    type === 'reply_comment' ||
+    (unknown && (type === 'send_message' || type === 'collect_input'))
+  ) {
     if (unknown && attempt !== null)
       post.add(() => metrics.sendUnknownDeliveredTotal.inc({ channel: attempt.channel }));
     await advance(tx, run, now, post, deps.log);

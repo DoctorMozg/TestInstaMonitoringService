@@ -257,6 +257,28 @@ describe('ADR-0005 dead send outcomes', () => {
         .executeTakeFirstOrThrow(),
     ).toEqual({ status: 'failed', end_reason: 'send_failed' });
   });
+  it.each(['unknown', 'in_flight'] as const)(
+    'fails a run with an unknown step type and %s attempt',
+    async (status) => {
+      await setup([{ id: 'bad', type: 'future_step' }]);
+      await seedAttempt(`step:${runId}:0`, 'bad', 'dm', status);
+      await deadStep();
+      expect(
+        await db.sql
+          .selectFrom('runs')
+          .select(['status', 'end_reason'])
+          .where('id', '=', runId)
+          .executeTakeFirstOrThrow(),
+      ).toEqual({ status: 'failed', end_reason: 'send_failed' });
+      expect(
+        await db.sql
+          .selectFrom('jobs')
+          .select('id')
+          .where('dedupe_key', '=', `step:${runId}:1`)
+          .executeTakeFirst(),
+      ).toBeUndefined();
+    },
+  );
   it('an unknown prompt starts its timeout using the original attempt start', async () => {
     await setup([{ id: 'ask', type: 'collect_input', timeout: '2h' }]);
     const waitId = await openPrompt();
