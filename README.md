@@ -8,25 +8,35 @@ A TypeScript backend for turning social media comments into conversations. Fasti
 
 [Run lifecycle](docs/architecture-at-a-glance.md#run-lifecycle) · [Database model](docs/architecture-at-a-glance.md#database-model) · [Edge cases](docs/architecture-at-a-glance.md#edge-cases)
 
-## Execution traces
+## Run locally
 
-**A `pricing` comment starts a DM conversation.** The run can wait for the buyer to reply and pick up where it left off.
+You’ll need Node 24.22.3 or later, pnpm 10.10.0, and Docker. From the repository root:
 
-![A public reply directs the buyer to a private email prompt. A valid reply resumes the run and sends the link.](docs/media/architecture/02-comment-to-dm.gif)
+```sh
+pnpm install --frozen-lockfile
+docker run -d --rm --name insta-postgres -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_PASSWORD=postgres postgres:17.6-alpine
+until docker exec insta-postgres pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 
-**A webhook arrives twice.** Recording the event and queuing its job share one transaction, so a replay creates no extra work.
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres
+export PLATFORM_ADAPTER=fake META_APP_SECRET=local-app-secret
+export META_VERIFY_TOKEN=local-verify-token GATEWAY_TOKEN_SECRET=local-gateway-secret
+pnpm db:migrate
+pnpm dev
+```
 
-![The first delivery writes the inbox event and job. The second delivery returns 200 without queuing another job.](docs/media/architecture/01-process-topology.gif)
+From another terminal, check readiness with `curl -fsS http://localhost:3000/readyz`. To clean up, stop the app and run `docker stop insta-postgres`.
 
-**Two runs wait for the same buyer.** A reply can close only the open wait. The next prompt is delayed to give late follow-ups time to arrive.
+## Test
 
-![Run A takes the reply before its timeout can close the wait. Run B then opens its wait and schedules its prompt.](docs/media/architecture/03-reply-correlation.gif)
+The end-to-end test starts its own PostgreSQL container, API, and worker and exercises the full `pricing` comment-to-DM flow.
 
-**A DM lands just before the API call times out.** A matching outbound webhook confirms delivery before the worker tries another send.
+```sh
+pnpm test tests/e2e/reference-flow.test.ts
+pnpm test  # Full test suite
+```
 
-![The worker records its send attempt, sees the timeout, and uses the matching outbound webhook to mark the DM delivered.](docs/media/architecture/04-send-reliability.gif)
-
-[Architecture](docs/design/0001-backend-architecture.md) · [Decision records](docs/decisions/) · [Ingest tests](src/ingest/plugin.test.ts) · [Wait tests](src/waits/closer.test.ts) · [Send recovery tests](src/engine/reconcile.test.ts)
+[Architecture design](docs/design/0001-backend-architecture.md) · [Decision records](docs/decisions/)
 
 ## Skills and AI use
 
@@ -37,7 +47,6 @@ I set the direction, chose the tradeoffs, and reviewed and approved the design a
 | `mz-research-pipe:deep-research` | Surfaced duplicate and out-of-order webhook delivery and ambiguous send outcomes early enough to design for them. |
 | `mz-gov:govern` and its review panels | Turned decisions about reply races and send retries into reviewable ADRs. The audits checked 480 claims and caught an alert that could never fire. |
 | `mz-orchestrate:orchestrate` with Claude and Codex | Review and repair cycles caught a worker shutdown race. The revised protocol charges a job attempt at activation, so a claim abandoned before activation does not spend one. |
-| `animation:anim-shot`, `animation:anim-render`, and FFmpeg | Turned the cases into diagrams with distinct states and at least five seconds to read each one. FFmpeg kept all four GIFs under 1 MB combined. |
 
 ## Current scope
 
