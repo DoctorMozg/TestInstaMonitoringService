@@ -4,9 +4,15 @@ A TypeScript backend for turning social media comments into conversations. Fasti
 
 ## Architecture at a glance
 
-![Signed webhooks reach Fastify. PostgreSQL commits the inbox event and job before Fastify returns 200. The worker claims jobs and sends replies through the platform gateway.](docs/media/architecture/system-structure.png)
+| System structure | Run lifecycle |
+| --- | --- |
+| [![Fastify commits each webhook event and job to PostgreSQL before acknowledging it. The worker claims jobs and sends replies.](docs/media/architecture/system-structure.png)](docs/media/architecture/system-structure.png) | [![A versioned run replies publicly, waits for an email, and sends a link after a valid reply.](docs/media/architecture/execution-design.png)](docs/media/architecture/execution-design.png) |
 
-[Run lifecycle](docs/architecture-at-a-glance.md#run-lifecycle) · [Database model](docs/architecture-at-a-glance.md#database-model) · [Edge cases](docs/architecture-at-a-glance.md#edge-cases)
+| Database model | Edge cases |
+| --- | --- |
+| [![Automation versions link to runs, waits, and send attempts. Inbox events queue jobs, and echoes can confirm sends.](docs/media/architecture/database-model.png)](docs/media/architecture/database-model.png) | [![How the service handles duplicate webhooks, reply and timeout races, worker shutdown, and uncertain sends.](docs/media/architecture/edge-cases.png)](docs/media/architecture/edge-cases.png) |
+
+[Architecture gallery and design references](docs/architecture-at-a-glance.md)
 
 ## Run locally
 
