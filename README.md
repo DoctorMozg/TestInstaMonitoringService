@@ -2,6 +2,12 @@
 
 A TypeScript backend for turning social media comments into conversations. Fastify accepts webhooks, PostgreSQL stores events and workflow state, and a separate worker runs the jobs.
 
+## Architecture at a glance
+
+![Signed webhooks reach Fastify. PostgreSQL commits the inbox event and job before Fastify returns 200. The worker claims jobs and sends replies through the platform gateway.](docs/media/architecture/system-structure.png)
+
+[Run lifecycle](docs/architecture-at-a-glance.md#run-lifecycle) · [Database model](docs/architecture-at-a-glance.md#database-model) · [Edge cases](docs/architecture-at-a-glance.md#edge-cases)
+
 ## Execution traces
 
 **A `pricing` comment starts a DM conversation.** The run can wait for the buyer to reply and pick up where it left off.
